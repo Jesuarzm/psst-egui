@@ -49,6 +49,20 @@ pub fn paint_sweep(painter: &egui::Painter, pos: Pos2, galley: &Arc<Galley>, sun
     }
 }
 
+/// Uncolored (`Color32::PLACEHOLDER`) layout with every row centered on x = 0, so wrapped
+/// lines are centered row by row. Row rects and cursor positions are in the same centered
+/// coordinates, so [`sweep_rects`] follows the words on each row unchanged.
+pub fn centered_job(text: &str, font: FontId, wrap: f32) -> LayoutJob {
+    let mut job = LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, wrap);
+    job.halign = egui::Align::Center;
+    job
+}
+
+/// Where to paint `galley` so it is centered on `center_x` with its top at `top`, whatever its alignment.
+pub fn centered_pos(galley: &Galley, center_x: f32, top: f32) -> Pos2 {
+    egui::pos2(center_x - galley.rect.center().x, top - galley.rect.min.y)
+}
+
 /// Fast mode: the words that have started in `sung`, the rest in `rest`.
 pub fn word_job(text: &str, started_chars: usize, font: FontId, sung: Color32, rest: Color32) -> LayoutJob {
     let split = text.char_indices().nth(started_chars).map_or(text.len(), |(byte, _)| byte);
@@ -69,6 +83,42 @@ mod tests {
             galley = Some(ctx.fonts(|f| f.layout(text.to_string(), FontId::proportional(20.0), Color32::PLACEHOLDER, wrap)));
         });
         galley.unwrap()
+    }
+
+    fn layout_centered(text: &str, wrap: f32) -> Arc<Galley> {
+        let ctx = egui::Context::default();
+        let mut galley = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            galley = Some(ctx.fonts(|f| f.layout_job(centered_job(text, FontId::proportional(20.0), wrap))));
+        });
+        galley.unwrap()
+    }
+
+    #[test]
+    fn centered_rows_and_sweep() {
+        let text = "Seven paper boats are waiting by the door while the kettle hums about the rain";
+        let g = layout_centered(text, 160.0);
+        assert!(g.rows.len() >= 3, "test text should wrap into 3+ rows, got {}", g.rows.len());
+        let at = centered_pos(&g, 300.0, 50.0);
+        let widths: Vec<f32> = g.rows.iter().map(|r| r.rect.width()).collect();
+        assert!(widths.iter().any(|w| (w - widths[0]).abs() > 5.0), "rows should differ in width");
+        for row in &g.rows {
+            // every row, wide or narrow, is centered on the same axis
+            let center = at.x + row.rect.center().x;
+            assert!((center - 300.0).abs() < 1.0, "row centered at {center}");
+        }
+        assert!((at.y + g.rect.min.y - 50.0).abs() < 0.01);
+        // the sweep runs over the first row, then starts at the left edge of the second one
+        let first_len = g.rows[0].char_count_including_newline();
+        let rects = sweep_rects(&g, first_len as f32 + 2.0);
+        assert_eq!(rects.len(), 2);
+        assert!((rects[0].min.x - g.rows[0].rect.min.x).abs() < 0.01);
+        assert!((rects[0].max.x - g.rows[0].rect.max.x).abs() < 0.01);
+        assert!((rects[1].min.x - g.rows[1].rect.min.x).abs() < 0.01);
+        let two_chars = g.pos_from_ccursor(CCursor::new(first_len + 2)).min.x;
+        assert!((rects[1].max.x - two_chars).abs() < 0.01);
+        assert!(rects[1].max.x < g.rows[1].rect.max.x);
+        assert!(rects[1].min.y >= rects[0].max.y - 0.01);
     }
 
     #[test]

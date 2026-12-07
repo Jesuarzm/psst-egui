@@ -1,32 +1,47 @@
-# Local PKGBUILD: builds the checkout this file lives in (no source download).
-#   git clone <repo> && cd psst-fork/packaging/arch && makepkg -si
+# Maintainer: Jesuar Miranda <jesuarzambrano@hotmail.com>
+#
+# Builds from a source archive of the repository, so it works both with plain makepkg and
+# in a clean chroot. Use build-release.sh, which creates the archive and builds the packages:
+#   ./build-release.sh              # release: tag v$pkgver, clean chroot (devtools: pkgctl build)
+#   ./build-release.sh --worktree   # test build of uncommitted changes, no tag needed
+#   add --local to use makepkg on this machine instead of the chroot
 pkgname=psst-egui
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='Lightweight native Spotify client (egui) built on psst-core'
 arch=('x86_64')
 url='https://github.com/Jesuarzm/psst-egui'
 license=('MIT')
-depends=('alsa-lib' 'dbus' 'openssl' 'zlib' 'zstd' 'brotli' 'wayland' 'libxkbcommon' 'mesa' 'xdg-utils' 'libpulse')
+# linked: alsa-lib dbus openssl; loaded with dlopen by winit/glutin: wayland libxkbcommon
+# libglvnd (libEGL/libGL); run as commands: xdg-open (login, links), pactl (volume sync)
+depends=('alsa-lib' 'dbus' 'openssl' 'wayland' 'libxkbcommon' 'libglvnd' 'xdg-utils' 'libpulse'
+         'hicolor-icon-theme')
 optdepends=('noto-fonts-cjk: CJK lyrics')
-makedepends=('rust' 'cargo')
-source=('psst-egui.desktop' 'psst-egui-icon.png')
-sha256sums=('SKIP' 'SKIP')
+makedepends=('cargo')
+# C parts (ring) don't need LTO, and a separate -debug package isn't shipped
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz" 'psst-egui.desktop' 'psst-egui-icon.png')
+sha256sums=('SKIP' 'SKIP' 'SKIP')
 
-_root() { (cd "$startdir/../.." && pwd); }
+prepare() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
 
 build() {
-    cd "$(_root)"
+    cd "$pkgname-$pkgver"
     # aggressive distro CFLAGS (e.g. CachyOS -march=native) break the
     # assembler step of `ring`; cargo doesn't need them
     unset CFLAGS CXXFLAGS
-    # portable baseline instead of makepkg.conf's `-C target-cpu=native`
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+    # portable baseline instead of a makepkg.conf `-C target-cpu=native`
     export RUSTFLAGS="-C opt-level=3 -C target-cpu=x86-64-v3"
-    cargo build --release --locked -p psst-egui
+    cargo build --frozen --release -p psst-egui
 }
 
 package() {
-    cd "$(_root)"
+    cd "$pkgname-$pkgver"
     install -Dm755 target/release/psst-egui "$pkgdir/usr/bin/psst-egui"
     install -Dm644 "$srcdir/psst-egui-icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/psst-egui.png"
     install -Dm644 "$srcdir/psst-egui.desktop" "$pkgdir/usr/share/applications/psst-egui.desktop"

@@ -364,7 +364,7 @@ fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mu
         section_title(ui, &t!("search.playlists"), Some(Chip::Playlists), actions);
         card_row(ui, "row_playlists", |ui| {
             for p in &page.playlists.items {
-                if media_card(ui, p.image.as_deref(), &p.name, &playlist_subtitle(p), false, true).clicked() {
+                if media_card(ui, p.image.as_deref(), &crate::playlist_name(&p.name), &playlist_subtitle(p), false, true).clicked() {
                     actions.push(Action::OpenPlaylist(p.clone()));
                 }
             }
@@ -401,7 +401,7 @@ fn grid_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, chip: Chip,
                 }
             }),
             _ => page.playlists.items.iter().for_each(|p| {
-                if media_card(ui, p.image.as_deref(), &p.name, &playlist_subtitle(p), false, true).clicked() {
+                if media_card(ui, p.image.as_deref(), &crate::playlist_name(&p.name), &playlist_subtitle(p), false, true).clicked() {
                     actions.push(Action::OpenPlaylist(p.clone()));
                 }
             }),

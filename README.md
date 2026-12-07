@@ -53,12 +53,13 @@ It is a fork of [jpochyla/psst](https://github.com/jpochyla/psst). The audio eng
 
 ### Arch Linux
 
-There is no AUR package; build it from the checkout:
+There is no AUR package. Install the `.pkg.tar.zst` from the [latest release](https://github.com/Jesuarzm/psst-egui/releases/latest) with `sudo pacman -U`, or build it from the checkout. The PKGBUILD builds the release tag that matches its `pkgver`:
 
 ```sh
 git clone https://github.com/Jesuarzm/psst-egui.git
 cd psst-egui/packaging/arch
-makepkg -si
+./build-release.sh --local        # or without --local: clean chroot, needs devtools
+sudo pacman -U ../../dist/psst-egui-*-x86_64.pkg.tar.zst
 ```
 
 The first build downloads a Japanese dictionary (see [Building](#building)), so it needs network access.
@@ -70,7 +71,7 @@ cargo build --release --locked -p psst-egui
 ./target/release/psst-egui
 ```
 
-You need a recent stable Rust toolchain, `pkg-config`, and development headers for ALSA and OpenSSL (e.g. `libasound2-dev libssl-dev` on Debian/Ubuntu). At runtime: Wayland/X11 libraries, OpenGL (Mesa), `xdg-utils` (opens the browser for login) and `pactl` (`libpulse`) for the volume sync. `noto-fonts-cjk` is recommended for CJK lyrics.
+You need a recent stable Rust toolchain, `pkg-config`, and development headers for ALSA and OpenSSL (e.g. `libasound2-dev libssl-dev` on Debian/Ubuntu). At runtime: Wayland/X11 libraries, OpenGL/EGL (`libglvnd` plus a driver such as Mesa), `xdg-utils` (opens the browser for login) and `pactl` (`libpulse`) for the volume sync. `noto-fonts-cjk` is recommended for CJK lyrics.
 
 ## First run
 

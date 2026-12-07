@@ -91,7 +91,12 @@ impl TranslationNote {
 
 /// The liked-songs pseudo playlist is named by the UI so it follows the UI language.
 fn playlist_display_name(p: &PlaylistRef) -> std::borrow::Cow<'_, str> {
-    if p.uri == "collection" { t!("liked.playlist_name") } else { p.name.as_str().into() }
+    if p.uri == "collection" { t!("liked.playlist_name") } else { playlist_name(&p.name) }
+}
+
+/// Spotify allows playlists with an empty name: show a placeholder instead of a blank row.
+pub(crate) fn playlist_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.trim().is_empty() { t!("sidebar.untitled_playlist") } else { name.into() }
 }
 
 #[derive(PartialEq)]
@@ -374,7 +379,7 @@ impl App {
         self.playlists
             .iter()
             .filter(|p| p.uri.starts_with("spotify:playlist:") && p.owner == me)
-            .map(|p| (p.uri.clone(), p.name.clone()))
+            .map(|p| (p.uri.clone(), playlist_name(&p.name).into_owned()))
             .collect()
     }
 
@@ -1118,8 +1123,16 @@ impl App {
             return;
         };
 
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let side = ui.available_width();
+        // cover, title and queue header stay put; only the queue scrolls. The cover fills the
+        // width up to a share of the panel height, so short windows still leave room for the queue.
+        let width = ui.available_width().max(0.0);
+        let height = width.min(ui.max_rect().height() * NOW_PLAYING_COVER_MAX_HEIGHT).max(0.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        // when it can't be square, the cover keeps the full width and shows its middle band
+        let shown = if width > 0.0 { height / width } else { 1.0 };
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - shown) / 2.0), egui::pos2(1.0, (1.0 + shown) / 2.0));
+        let side = rect.height();
+        {
             // se anima siempre en modo Animado: así el estado arranca en 0 y el primer cambio también se funde
             let fade = if self.animations {
                 let v = anim::value(ui.ctx(), egui::Id::new("cover_fade"), self.cover_fade_gen, anim::COVER);
@@ -1131,27 +1144,22 @@ impl App {
                 self.cover_large_prev = None;
             }
             if let Some(texture) = self.cover_large_texture.as_ref().or(self.cover_texture.as_ref()) {
-                let prev = self.cover_large_prev.as_ref();
-                egui::Frame::none()
+                let shadow = egui::Shadow {
+                    offset: egui::vec2(0.0, 6.0),
+                    blur: 18.0,
+                    spread: 0.0,
+                    color: egui::Color32::from_black_alpha(90),
+                };
+                ui.painter().add(shadow.as_shape(rect, theme::rounding()));
+                if let Some(prev) = self.cover_large_prev.as_ref() {
+                    egui::Image::new(prev).uv(uv).rounding(theme::rounding()).paint_at(ui, rect);
+                }
+                egui::Image::new(texture)
+                    .uv(uv)
                     .rounding(theme::rounding())
-                    .shadow(egui::Shadow {
-                        offset: egui::vec2(0.0, 6.0),
-                        blur: 18.0,
-                        spread: 0.0,
-                        color: egui::Color32::from_black_alpha(90),
-                    })
-                    .show(ui, |ui| {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-                        if let Some(prev) = prev {
-                            egui::Image::new(prev).rounding(theme::rounding()).paint_at(ui, rect);
-                        }
-                        egui::Image::new(texture)
-                            .rounding(theme::rounding())
-                            .tint(egui::Color32::WHITE.gamma_multiply(fade))
-                            .paint_at(ui, rect);
-                    });
+                    .tint(egui::Color32::WHITE.gamma_multiply(fade))
+                    .paint_at(ui, rect);
             } else {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
                 ui.painter().rect_filled(rect, theme::rounding(), ui.visuals().faint_bg_color);
                 ui.painter().text(
                     rect.center(),
@@ -1161,7 +1169,8 @@ impl App {
                     ui.visuals().weak_text_color(),
                 );
             }
-
+        }
+        {
             ui.add_space(14.0);
             let text = ui.visuals().text_color();
             ui.label(egui::RichText::new(title).size(20.0).color(text));
@@ -1197,15 +1206,18 @@ impl App {
             ui.add_space(6.0);
             if upcoming.is_empty() {
                 ui.label(egui::RichText::new(t!("now_playing.queue_empty")).weak());
+                return;
             }
-            for (count, track) in &upcoming {
-                match self.queue_row(ui, track) {
-                    QueueRowClick::Artist(target) => self.open_artist(target),
-                    QueueRowClick::Play => self.playback.skip_ahead(*count),
-                    QueueRowClick::None => {}
+            egui::ScrollArea::vertical().id_salt("now_playing_queue").auto_shrink(false).show(ui, |ui| {
+                for (count, track) in &upcoming {
+                    match self.queue_row(ui, track) {
+                        QueueRowClick::Artist(target) => self.open_artist(target),
+                        QueueRowClick::Play => self.playback.skip_ahead(*count),
+                        QueueRowClick::None => {}
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn queue_row(&mut self, ui: &mut egui::Ui, track: &QueueTrack) -> QueueRowClick {
@@ -2310,6 +2322,8 @@ fn seek_bar(ui: &mut egui::Ui, position: std::time::Duration, duration: std::tim
 
 const MIN_LAYOUT: egui::Vec2 = egui::vec2(560.0, 440.0);
 const NOW_PLAYING_MIN_WIDTH: f32 = 260.0;
+/// largest share of the Now Playing panel height the cover may take
+const NOW_PLAYING_COVER_MAX_HEIGHT: f32 = 0.4;
 
 enum QueueRowClick {
     None,

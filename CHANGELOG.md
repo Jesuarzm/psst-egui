@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-07
+
+### Changed
+- Now Playing panel: the cover, title, artists and album stay in place and only the "Up next" queue scrolls. The cover takes at most 40% of the panel height; when it can't be square it keeps the full width and shows the middle of the image.
+- Release packages are built from the git tag in a clean chroot (`packaging/arch/build-release.sh`, using devtools), and the build no longer needs a `.git` directory.
+- Arch package dependencies: added `hicolor-icon-theme` and `libglvnd` (instead of `mesa`, so any OpenGL driver works); dropped `zlib`, `zstd` and `brotli`, which the binary doesn't use.
+
+### Fixed
+- Wrapped lyric lines are centered row by row in Animated mode (including translation and pronunciation), and the word-by-word highlight follows each row.
+- Playlists with an empty name show "Untitled playlist" instead of a blank entry.
+- The artist line in queue and search rows was cut off at the bottom.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
@@ -34,5 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release.
 
+[0.3.1]: https://github.com/Jesuarzm/psst-egui/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Jesuarzm/psst-egui/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Jesuarzm/psst-egui/releases/tag/v0.2.0

@@ -106,6 +106,7 @@ top:
 sidebar:
   playlists: "Playlists"
   song_count: "%{count} songs"
+  untitled_playlist: "Untitled playlist"
 
 tracks:
   heading: "Tracks"

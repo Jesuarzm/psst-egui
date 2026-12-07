@@ -1,4 +1,4 @@
-# Maintainer: Jesuar Miranda <jesuarzambrano@gmail.com>
+# Maintainer: Jesuar Miranda <jesuarzambrano@hotmail.com>
 # VCS package: always builds the latest commit on GitHub, not a checkout on
 # disk — this is the file meant to eventually go up on the AUR as
 # psst-egui-git. There's also packaging/arch/PKGBUILD, which builds
@@ -11,7 +11,10 @@ pkgdesc='Lightweight native Spotify client (egui fork) built on psst-core (git v
 arch=('x86_64')
 url='https://github.com/Jesuarzm/psst-egui'
 license=('MIT')
-depends=('alsa-lib' 'dbus' 'openssl' 'zlib' 'zstd' 'brotli' 'wayland' 'libxkbcommon' 'mesa' 'xdg-utils' 'libpulse')
+# linked: alsa-lib dbus openssl; loaded with dlopen by winit/glutin: wayland libxkbcommon
+# libglvnd (libEGL/libGL); run as commands: xdg-open (login, links), pactl (volume sync)
+depends=('alsa-lib' 'dbus' 'openssl' 'wayland' 'libxkbcommon' 'libglvnd' 'xdg-utils' 'libpulse'
+         'hicolor-icon-theme')
 optdepends=('noto-fonts-cjk: CJK lyrics')
 makedepends=('rust' 'cargo' 'git')
 provides=('psst-egui')

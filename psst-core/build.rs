@@ -7,15 +7,19 @@ fn main() {
     let outfile = format!("{outdir}/build-time.txt");
 
     let mut fh = fs::File::create(outfile).unwrap();
-    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    // reproducible builds (makepkg, clean chroots) pin the time through SOURCE_DATE_EPOCH
+    let now = env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())
+        .unwrap_or_else(|| OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()));
     write!(fh, r#""{now}""#).ok();
 
-    let git_config = File::from_git_dir("../.git/".into()).expect("Git Config not found!");
-    // Get Git's 'Origin' URL
-    let mut remote_url = git_config
-        .raw_value("remote.origin.url")
-        .expect("Couldn't extract origin url!")
-        .to_string();
+    // Git's 'origin' URL; empty when building from a source archive without `.git`
+    let mut remote_url = File::from_git_dir("../.git/".into())
+        .ok()
+        .and_then(|config| config.raw_value("remote.origin.url").ok().map(|v| v.to_string()))
+        .unwrap_or_default();
 
     // Check whether origin is accessed via ssh
     if remote_url.contains('@') {

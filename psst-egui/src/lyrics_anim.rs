@@ -111,8 +111,7 @@ impl View<'_> {
             return pos;
         };
         // laid out uncolored (PLACEHOLDER) and tinted when painted, so the per-frame color fade reuses egui's galley cache
-        let uncolored = Color32::PLACEHOLDER;
-        let layout = |text: &str, size: f32| painter.layout(text.to_owned(), FontId::proportional(size), uncolored, wrap);
+        let layout = |text: &str, size: f32| painter.layout_job(karaoke::centered_job(text, FontId::proportional(size), wrap));
         let blocks: Vec<Block> = (lo..=hi)
             .map(|idx| {
                 let d = (idx as f32 - pos).abs();
@@ -157,7 +156,7 @@ impl View<'_> {
             let mut y = tops[i] + offset;
             for (galley, color, sweep) in galleys {
                 let size = galley.size();
-                let at = egui::pos2(rect.center().x - size.x / 2.0, y);
+                let at = karaoke::centered_pos(&galley, rect.center().x, y);
                 match sweep {
                     Some((sung, accent)) => karaoke::paint_sweep(&painter, at, &galley, sung, color, accent),
                     None => painter.galley(at, galley, color),
@@ -177,7 +176,7 @@ impl View<'_> {
     /// doesn't lay out (or rasterize glyphs for) anything new.
     fn prewarm(&self, painter: &egui::Painter, current: usize, wrap: f32) {
         let layout = |text: &str, size: f32| {
-            let _ = painter.layout(text.to_owned(), FontId::proportional(size), Color32::PLACEHOLDER, wrap);
+            let _ = painter.layout_job(karaoke::centered_job(text, FontId::proportional(size), wrap));
         };
         let next = current + 1;
         if next < self.lines.len() {

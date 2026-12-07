@@ -133,7 +133,7 @@ impl App {
         }
         self.tracks = self.rt.block_on(library::tracks(&self.session, &playlist.uri));
         self.loaded_playlist_uri = Some(playlist.uri.clone());
-        self.tracks_label = playlist.name.clone();
+        self.tracks_label = crate::playlist_name(&playlist.name).into_owned();
         self.resolve_owner_name_for(&playlist);
         self.nav.push(Screen::Playlist(playlist));
     }
@@ -462,6 +462,10 @@ pub(crate) fn artist_links_at(
     uris: &[String],
     style: impl Fn(&str) -> egui::RichText,
 ) -> Option<ArtistTarget> {
+    // `horizontal` makes a row `interact_size.y` tall and centers the text in it: a shorter
+    // rect would clip the bottom of the names, so grow it around the same center
+    let height = rect.height().max(ui.spacing().interact_size.y);
+    let rect = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), height));
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
