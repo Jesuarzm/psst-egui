@@ -22,7 +22,7 @@ pub fn spawn(playback: Playback, session: Session) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("no se pudo crear el runtime de MPRIS");
+            .expect("could not create the MPRIS runtime");
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, run(playback, session));
     });
@@ -43,7 +43,7 @@ async fn run(playback: Playback, session: Session) {
     {
         Ok(player) => player,
         Err(err) => {
-            eprintln!("mpris: no se pudo registrar el servicio D-Bus ({err}), sigo sin MPRIS");
+            eprintln!("mpris: could not register the D-Bus service ({err}); continuing without MPRIS");
             return;
         }
     };

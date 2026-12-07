@@ -83,7 +83,7 @@ pub async fn store_playlist_covers(session: &Session, playlists: &[PlaylistRef])
                     let _ = std::fs::rename(&tmp, &path);
                 }
             }
-            Err(e) => eprintln!("playlists: no se pudo bajar la portada de {}: {e}", p.uri),
+            Err(e) => eprintln!("playlists: could not download the cover for {}: {e}", p.uri),
         }
     }
     let Ok(entries) = std::fs::read_dir(&dir) else { return };

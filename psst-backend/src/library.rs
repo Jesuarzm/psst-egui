@@ -134,26 +134,26 @@ pub async fn connect() -> Session {
     let credentials = if let Some(creds) = cache.credentials() {
         creds
     } else {
-        println!("Login (librería) por OAuth...");
+        println!("Library login via OAuth...");
         librespot_oauth::OAuthClientBuilder::new(CLIENT_ID, REDIRECT_URI, vec!["streaming"])
             .open_in_browser()
             .build()
             .and_then(|c| c.get_access_token())
             .map(|t| Credentials::with_access_token(t.access_token))
-            .expect("login OAuth de la libreria fallo")
+            .expect("library OAuth login failed")
     };
 
     let session = Session::new(SessionConfig::default(), Some(cache));
     session
         .connect(credentials, true)
         .await
-        .expect("no se pudo conectar la sesion de libreria");
+        .expect("could not connect the library session");
     session
 }
 
 pub fn liked_playlist(username: String) -> PlaylistRef {
     PlaylistRef {
-        name: "♥ Me gusta".to_string(),
+        name: "♥ Liked Songs".to_string(),
         uri: "collection".to_string(),
         track_count: 0,
         cover_url: None,
@@ -255,14 +255,14 @@ pub async fn refresh_playlists(session: &Session) -> Option<Vec<PlaylistRef>> {
     let bytes = match session.spclient().get_rootlist(0, Some(200)).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("playlists: no se pudo leer la lista de playlists (rootlist): {e:?}");
+            eprintln!("playlists: could not read the playlist list (rootlist): {e:?}");
             return None;
         }
     };
     let content = match SelectedListContent::parse_from_bytes(&bytes) {
         Ok(content) => content,
         Err(e) => {
-            eprintln!("playlists: rootlist ilegible: {e}");
+            eprintln!("playlists: unreadable rootlist: {e}");
             return None;
         }
     };
@@ -298,7 +298,7 @@ pub async fn refresh_playlists(session: &Session) -> Option<Vec<PlaylistRef>> {
             entries.push(c.clone());
         }
     }
-    eprintln!("playlists: {reused} sin cambios, {fetched} pedidas a Spotify, {kept} del cache por error");
+    eprintln!("playlists: {reused} unchanged, {fetched} fetched from Spotify, {kept} kept from cache after errors");
 
     let mut out = vec![liked_playlist(username.clone())];
     out.extend(entries.iter().map(CachedPlaylist::to_ref));
@@ -313,7 +313,7 @@ pub async fn playlist_ref(session: &Session, uri: &str) -> Option<PlaylistRef> {
     let p = match LsPlaylist::get(session, &id).await {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("playlists: no se pudo leer {uri}: {e:?}");
+            eprintln!("playlists: could not read {uri}: {e:?}");
             return None;
         }
     };
@@ -617,7 +617,7 @@ async fn liked_track_uris(session: &Session) -> Vec<(String, Option<i64>)> {
     let ctx = match session.spclient().get_context(&collection_uri).await {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("me gusta: no se pudo leer la colección: {e:?}");
+            eprintln!("liked songs: could not read the collection: {e:?}");
             return vec![];
         }
     };

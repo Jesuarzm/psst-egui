@@ -25,13 +25,13 @@ pub enum Chip {
 impl Chip {
     pub const ALL: [Chip; 5] = [Chip::All, Chip::Tracks, Chip::Artists, Chip::Albums, Chip::Playlists];
 
-    fn label(self) -> &'static str {
+    fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Chip::All => "Todo",
-            Chip::Tracks => "Canciones",
-            Chip::Artists => "Artistas",
-            Chip::Albums => "Álbumes",
-            Chip::Playlists => "Playlists",
+            Chip::All => t!("search.chip_all"),
+            Chip::Tracks => t!("search.songs"),
+            Chip::Artists => t!("search.artists"),
+            Chip::Albums => t!("search.albums"),
+            Chip::Playlists => t!("search.playlists"),
         }
     }
 }
@@ -86,7 +86,7 @@ enum Action {
 
 pub(crate) fn webapi_token() -> Result<String, String> {
     search::webapi_token_if_available()
-        .ok_or_else(|| "la búsqueda no está conectada — configúrala en Ajustes (⚙)".to_string())
+        .ok_or_else(|| t!("search.not_connected").to_string())
 }
 
 fn pick_best(query: &str, page: &SearchPage) -> Best {
@@ -126,7 +126,7 @@ impl App {
         self.selected_playlist = None;
         self.loaded_playlist_uri = None;
         self.tracks.clear();
-        self.tracks_label = format!("Búsqueda: {query}");
+        self.tracks_label = t!("search.tracks_label", query = query).to_string();
         self.search_query.clear();
         self.spawn_search_request(query, &SearchKind::ALL, 0, None, generation);
     }
@@ -224,11 +224,11 @@ impl App {
         let Some(st) = &self.search else { return false };
         let mut actions = Vec::new();
 
-        ui.label(egui::RichText::new(format!("Resultados para \"{}\"", st.query)).size(20.0));
+        ui.label(egui::RichText::new(t!("search.results_for", query = st.query)).size(20.0));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             for (i, chip) in Chip::ALL.into_iter().enumerate() {
-                if chip_button(ui, chip.label(), st.chip == chip)
+                if chip_button(ui, &chip.label(), st.chip == chip)
                     .on_hover_text(format!("Ctrl+{}", i + 1))
                     .clicked()
                 {
@@ -239,20 +239,20 @@ impl App {
         ui.add_space(8.0);
 
         if let Some(e) = &st.error {
-            ui.label(egui::RichText::new(format!("búsqueda falló: {e}")).color(ui.visuals().error_fg_color));
+            ui.label(egui::RichText::new(t!("search.failed", error = e)).color(ui.visuals().error_fg_color));
         }
         let show_table = st.chip == Chip::Tracks;
         match &st.page {
             None if st.loading.is_some() => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(egui::RichText::new("Buscando…").weak());
+                    ui.label(egui::RichText::new(t!("search.searching")).weak());
                 });
             }
             None => {}
             Some(page) if show_table => {
                 if page.tracks.items.is_empty() {
-                    ui.label(egui::RichText::new("No hay canciones para esta búsqueda.").weak());
+                    ui.label(egui::RichText::new(t!("search.empty_songs")).weak());
                 }
                 more_button(ui, st, SearchKind::Track, page.tracks.has_more(), &mut actions);
             }
@@ -314,7 +314,7 @@ impl App {
 
 fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mut Vec<Action>) {
     if page.is_empty() {
-        ui.label(egui::RichText::new(format!("Sin resultados para \"{}\".", st.query)).weak());
+        ui.label(egui::RichText::new(t!("search.no_results", query = st.query)).weak());
         return;
     }
 
@@ -331,7 +331,7 @@ fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mu
 
     if matches!(st.best, Best::Artist { .. }) && !page.tracks.items.is_empty() {
         ui.add_space(16.0);
-        section_title(ui, "Canciones", Some(Chip::Tracks), actions);
+        section_title(ui, &t!("search.songs"), Some(Chip::Tracks), actions);
         for (i, t) in page.tracks.items.iter().take(SUMMARY_TRACKS).enumerate() {
             result_row(ui, t, Action::PlayResult(i), actions);
         }
@@ -339,10 +339,10 @@ fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mu
 
     if !page.artists.items.is_empty() {
         ui.add_space(16.0);
-        section_title(ui, "Artistas", Some(Chip::Artists), actions);
+        section_title(ui, &t!("search.artists"), Some(Chip::Artists), actions);
         card_row(ui, "row_artists", |ui| {
             for a in &page.artists.items {
-                if media_card(ui, a.image.as_deref(), &a.name, "Artista", true, true).clicked() {
+                if media_card(ui, a.image.as_deref(), &a.name, &t!("search.artist"), true, true).clicked() {
                     actions.push(Action::OpenArtist(a.into()));
                 }
             }
@@ -350,7 +350,7 @@ fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mu
     }
     if !page.albums.items.is_empty() {
         ui.add_space(16.0);
-        section_title(ui, "Álbumes", Some(Chip::Albums), actions);
+        section_title(ui, &t!("search.albums"), Some(Chip::Albums), actions);
         card_row(ui, "row_albums", |ui| {
             for a in &page.albums.items {
                 if media_card(ui, a.image.as_deref(), &a.name, &album_subtitle(a), false, true).clicked() {
@@ -361,7 +361,7 @@ fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mu
     }
     if !page.playlists.items.is_empty() {
         ui.add_space(16.0);
-        section_title(ui, "Playlists", Some(Chip::Playlists), actions);
+        section_title(ui, &t!("search.playlists"), Some(Chip::Playlists), actions);
         card_row(ui, "row_playlists", |ui| {
             for p in &page.playlists.items {
                 if media_card(ui, p.image.as_deref(), &p.name, &playlist_subtitle(p), false, true).clicked() {
@@ -379,14 +379,19 @@ fn grid_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, chip: Chip,
         _ => (page.playlists.items.is_empty(), SearchKind::Playlist, page.playlists.has_more()),
     };
     if empty {
-        ui.label(egui::RichText::new(format!("No hay {} para esta búsqueda.", chip.label().to_lowercase())).weak());
+        let msg = match chip {
+            Chip::Artists => t!("search.empty_artists"),
+            Chip::Albums => t!("search.empty_albums"),
+            _ => t!("search.empty_playlists"),
+        };
+        ui.label(egui::RichText::new(msg).weak());
         return;
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
         match chip {
             Chip::Artists => page.artists.items.iter().for_each(|a| {
-                if media_card(ui, a.image.as_deref(), &a.name, "Artista", true, true).clicked() {
+                if media_card(ui, a.image.as_deref(), &a.name, &t!("search.artist"), true, true).clicked() {
                     actions.push(Action::OpenArtist(a.into()));
                 }
             }),
@@ -407,12 +412,12 @@ fn grid_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, chip: Chip,
 }
 
 fn best_card(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mut Vec<Action>) {
-    section_title(ui, "Mejor resultado", None, actions);
+    section_title(ui, &t!("search.top_result"), None, actions);
     let (image, title, subtitle, round) = match &st.best {
-        Best::Artist { artist, .. } => (artist.image.as_deref(), artist.name.clone(), "Artista".to_string(), true),
+        Best::Artist { artist, .. } => (artist.image.as_deref(), artist.name.clone(), t!("search.artist").to_string(), true),
         Best::Track => {
-            let t = &page.tracks.items[0];
-            (t.image.as_deref(), t.name.clone(), format!("Canción · {}", t.artist), false)
+            let Some(t) = page.tracks.items.first() else { return };
+            (t.image.as_deref(), t.name.clone(), t!("search.song_by", artist = t.artist).to_string(), false)
         }
         Best::None => return,
     };
@@ -442,7 +447,7 @@ fn best_card(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &m
         let radius = 24.0;
         let center = card.right_bottom() - egui::vec2(16.0 + radius, 16.0 + radius);
         let button_rect = egui::Rect::from_center_size(center, egui::vec2(radius * 2.0, radius * 2.0));
-        let tip = if matches!(st.best, Best::Artist { .. }) { "Reproducir populares" } else { "Reproducir" };
+        let tip = if matches!(st.best, Best::Artist { .. }) { t!("search.play_popular") } else { t!("common.play") };
         let button = ui
             .interact(button_rect, ui.id().with("best_play"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -472,7 +477,7 @@ fn result_row(ui: &mut egui::Ui, t: &TrackHit, play: Action, actions: &mut Vec<A
 fn best_tracks(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mut Vec<Action>) {
     match &st.best {
         Best::Artist { top, .. } => {
-            section_title(ui, "Populares", None, actions);
+            section_title(ui, &t!("search.popular"), None, actions);
             match top {
                 None => {
                     ui.spinner();
@@ -481,7 +486,7 @@ fn best_tracks(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: 
                     ui.label(egui::RichText::new(e).weak().small());
                 }
                 Some(Ok(tracks)) if tracks.is_empty() => {
-                    ui.label(egui::RichText::new("Sin canciones populares.").weak());
+                    ui.label(egui::RichText::new(t!("search.no_popular")).weak());
                 }
                 Some(Ok(tracks)) => {
                     for (i, t) in tracks.iter().enumerate() {
@@ -491,7 +496,7 @@ fn best_tracks(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: 
             }
         }
         _ if !page.tracks.items.is_empty() => {
-            section_title(ui, "Canciones", Some(Chip::Tracks), actions);
+            section_title(ui, &t!("search.songs"), Some(Chip::Tracks), actions);
             for (i, t) in page.tracks.items.iter().take(SUMMARY_TRACKS).enumerate() {
                 result_row(ui, t, Action::PlayResult(i), actions);
             }
@@ -520,7 +525,7 @@ fn section_title(ui: &mut egui::Ui, title: &str, see_all: Option<Chip>, actions:
         ui.label(egui::RichText::new(title).size(18.0).color(ui.visuals().text_color()));
         if let Some(chip) = see_all {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.link("Ver todo").clicked() {
+                if ui.link(t!("search.see_all")).clicked() {
                     actions.push(Action::Chip(chip));
                 }
             });
@@ -533,9 +538,9 @@ fn more_button(ui: &mut egui::Ui, st: &SearchState, kind: SearchKind, has_more: 
     if st.loading == Some(Some(kind)) {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(egui::RichText::new("Cargando…").weak());
+            ui.label(egui::RichText::new(t!("common.loading")).weak());
         });
-    } else if has_more && ui.button("Ver más").clicked() {
+    } else if has_more && ui.button(t!("common.see_more")).clicked() {
         actions.push(Action::More(kind));
     }
 }
@@ -550,9 +555,9 @@ fn album_subtitle(a: &search::AlbumHit) -> String {
 
 fn playlist_subtitle(p: &search::PlaylistHit) -> String {
     if p.owner.is_empty() {
-        "Playlist".to_string()
+        t!("search.playlist").to_string()
     } else {
-        format!("De {}", p.owner)
+        t!("search.by_owner", owner = p.owner).to_string()
     }
 }
 

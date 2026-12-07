@@ -199,6 +199,6 @@ mod tests {
     #[test]
     fn han_only_line_follows_the_song_language() {
         let out = romanize_lines(&["電光石火".to_string(), "ありがとう".to_string()]);
-        assert!(out[0].contains("denkō"), "salió: {}", out[0]);
+        assert!(out[0].contains("denkō"), "got: {}", out[0]);
     }
 }

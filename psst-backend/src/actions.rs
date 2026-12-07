@@ -8,7 +8,7 @@ fn check(response: reqwest::blocking::Response) -> Result<(), String> {
     }
     let status = response.status();
     let body = response.text().unwrap_or_default();
-    Err(format!("Spotify respondió {status}: {body}"))
+    Err(t!("backend.spotify_status_body", status = status, body = body).to_string())
 }
 
 pub fn set_liked(access_token: &str, track_uri: &str, liked: bool) -> Result<(), String> {
@@ -31,7 +31,7 @@ pub fn set_liked(access_token: &str, track_uri: &str, liked: bool) -> Result<(),
 pub fn add_to_playlist(access_token: &str, playlist_uri: &str, track_uri: &str) -> Result<(), String> {
     let playlist_id = playlist_uri
         .strip_prefix("spotify:playlist:")
-        .ok_or_else(|| "uri de playlist inválida".to_string())?;
+        .ok_or_else(|| t!("backend.invalid_playlist_uri").to_string())?;
     let response = reqwest::blocking::Client::new()
         .post(format!("{API}/playlists/{playlist_id}/items"))
         .bearer_auth(access_token)

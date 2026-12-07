@@ -172,7 +172,7 @@ pub fn webapi_token_if_available() -> Option<String> {
 }
 
 pub fn connect_webapi(auth_url_out: impl FnOnce(&str)) -> Result<(), String> {
-    let client_id = webapi_client_id().ok_or("falta el Client ID")?;
+    let client_id = webapi_client_id().ok_or_else(|| t!("backend.missing_client_id").to_string())?;
     let (auth_url, pkce_verifier) = oauth::generate_webapi_auth_url(&client_id, REDIRECT_PORT);
     auth_url_out(&auth_url);
     let _ = open::that(&auth_url);
@@ -203,7 +203,7 @@ impl std::fmt::Display for ApiError {
                     .ok()
                     .and_then(|s| s.canonical_reason())
                     .unwrap_or("");
-                write!(f, "Spotify respondió {code} {reason}: {body}")
+                write!(f, "{}", t!("backend.spotify_status_reason", code = code, reason = reason, body = body))
             }
             ApiError::Other(e) => write!(f, "{e}"),
         }
@@ -242,10 +242,7 @@ fn api_get<T: serde::de::DeserializeOwned>(
                 .map(Duration::from_secs)
                 .unwrap_or(Duration::from_secs(1));
             if wait > MAX_RETRY_AFTER {
-                return Err(ApiError::Other(format!(
-                    "Spotify pidió esperar {} s (demasiados pedidos)",
-                    wait.as_secs()
-                )));
+                return Err(ApiError::Other(t!("backend.spotify_retry_after", secs = wait.as_secs()).to_string()));
             }
             std::thread::sleep(wait);
             continue;
@@ -255,7 +252,7 @@ fn api_get<T: serde::de::DeserializeOwned>(
         }
         return response.json().map_err(|e| ApiError::Other(e.to_string()));
     }
-    Err(ApiError::Other("Spotify sigue respondiendo 429 (demasiados pedidos)".to_string()))
+    Err(ApiError::Other(t!("backend.spotify_still_429").to_string()))
 }
 
 /// Se intenta 20; en modo Development solo se acepta 10 (400 "Invalid limit").
@@ -554,7 +551,7 @@ pub fn find_artist(access_token: &str, name: &str) -> Result<ArtistHit, String> 
     let exact = artists.iter().position(|a| normalize_name(&a.name) == wanted);
     match exact {
         Some(i) => Ok(artists.swap_remove(i)),
-        None => artists.into_iter().next().ok_or_else(|| format!("no se encontró al artista \"{name}\"")),
+        None => artists.into_iter().next().ok_or_else(|| t!("backend.artist_not_found", name = name).to_string()),
     }
 }
 
@@ -653,10 +650,10 @@ pub enum NameError {
 impl std::fmt::Display for NameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NameError::Empty => write!(f, "el perfil no tiene nombre"),
-            NameError::Forbidden => write!(f, "Spotify no deja ver este perfil (403)"),
-            NameError::NotFound => write!(f, "el usuario no existe (404)"),
-            NameError::NoToken => write!(f, "búsqueda (Web API) sin conectar"),
+            NameError::Empty => write!(f, "{}", t!("backend.profile_no_name")),
+            NameError::Forbidden => write!(f, "{}", t!("backend.profile_forbidden")),
+            NameError::NotFound => write!(f, "{}", t!("backend.user_not_found")),
+            NameError::NoToken => write!(f, "{}", t!("backend.webapi_not_connected")),
             NameError::Other(e) => write!(f, "{e}"),
         }
     }
@@ -675,7 +672,7 @@ fn webapi_get_display_name(access_token: &str, url: &str) -> NameFetch {
         403 => return Err(NameError::Forbidden),
         404 => return Err(NameError::NotFound),
         _ if !response.status().is_success() => {
-            return Err(NameError::Other(format!("Spotify respondió {}", response.status())));
+            return Err(NameError::Other(t!("backend.spotify_status", status = response.status()).to_string()));
         }
         _ => {}
     }

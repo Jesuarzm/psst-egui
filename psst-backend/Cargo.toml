@@ -31,6 +31,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 lindera = { version = "6.0.0", features = ["embed-ipadic"] }
 wana_kana = "5.0.0"
 pinyin = "0.11.0"
+whatlang = "0.16"
+rust-i18n = "3"
 
 # misma versión que psst_core::oauth (comparte PkceCodeVerifier)
 oauth2 = "4.4.2"
+
+[dev-dependencies]
+serde_yaml = "0.9"

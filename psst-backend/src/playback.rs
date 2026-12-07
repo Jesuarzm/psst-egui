@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::Sender;
@@ -38,6 +38,8 @@ pub struct QueueTrack {
 pub struct Status {
     pub playing: bool,
     pub position: Duration,
+    /// when `position` was last set; see [`Status::live_position`]
+    pub position_at: Option<Instant>,
     pub duration: Duration,
     pub volume: f64,
     pub title: Option<String>,
@@ -53,11 +55,38 @@ pub struct Status {
     pub meta_rev: u64,
 }
 
+/// The player reports its position about once a second: too coarse for word-by-word
+/// lyrics. While playing, the position is advanced by the time since the last report,
+/// up to [`MAX_EXTRAPOLATION`] (if reports stop, e.g. while buffering, it waits).
+pub const MAX_EXTRAPOLATION: Duration = Duration::from_millis(1500);
+
+pub fn extrapolate(position: Duration, since_report: Option<Duration>, playing: bool, duration: Duration) -> Duration {
+    let Some(since) = since_report.filter(|_| playing) else {
+        return position;
+    };
+    let live = position + since.min(MAX_EXTRAPOLATION);
+    if duration.is_zero() { live } else { live.min(duration) }
+}
+
+impl Status {
+    fn set_position(&mut self, position: Duration) {
+        self.position = position;
+        self.position_at = Some(Instant::now());
+    }
+
+    /// Current position, smoothed between player reports; use for anything timed finer
+    /// than a second (lyrics). `position` stays the last reported value.
+    pub fn live_position(&self) -> Duration {
+        extrapolate(self.position, self.position_at.map(|t| t.elapsed()), self.playing, self.duration)
+    }
+}
+
 impl Default for Status {
     fn default() -> Self {
         Self {
             playing: false,
             position: Duration::ZERO,
+            position_at: None,
             duration: Duration::ZERO,
             volume: 1.0,
             title: None,
@@ -91,18 +120,18 @@ const UPCOMING_LIMIT: usize = 50;
 impl Playback {
     pub fn connect() -> Self {
         let login_creds = crate::login::load_credentials()
-            .expect("no hay credenciales guardadas — falta iniciar sesión");
+            .expect("no saved credentials; log in first");
         let session = SessionService::with_config(SessionConfig {
             login_creds,
             proxy_url: None,
         });
-        session.connected().expect("no se pudo conectar la sesion de audio");
+        session.connected().expect("could not connect the audio session");
 
         let cdn = Cdn::new(session.clone(), None).expect("cdn");
         let cache_dir = format!("{}/.cache/psst-tui/audio", env::var("HOME").unwrap());
-        std::fs::create_dir_all(&cache_dir).expect("no se pudo crear el dir de cache");
+        std::fs::create_dir_all(&cache_dir).expect("could not create the cache directory");
         let cache = Cache::new(PathBuf::from(cache_dir)).expect("cache");
-        let output = DefaultAudioOutput::open().expect("no se pudo abrir el dispositivo de audio");
+        let output = DefaultAudioOutput::open().expect("could not open the audio device");
         let player = Player::new(session, cdn, cache, PlaybackConfig::default(), &output);
         let sender = player.sender();
 
@@ -237,7 +266,7 @@ impl Playback {
                 return;
             }
             let target = position.min(s.duration);
-            s.position = target;
+            s.set_position(target);
             target
         };
         self.seek(target);
@@ -335,7 +364,7 @@ fn update_status(
     match event {
         PlayerEvent::Playing { path, position } | PlayerEvent::Resuming { path, position } => {
             s.playing = true;
-            s.position = *position;
+            s.set_position(*position);
             s.duration = path.duration;
             if let Some(meta) = queue_meta.lock().unwrap().get(&path.item_id) {
                 s.title = Some(meta.title.clone());
@@ -350,18 +379,18 @@ fn update_status(
             }
         }
         PlayerEvent::Position { path, position } => {
-            s.position = *position;
+            s.set_position(*position);
             s.duration = path.duration;
         }
         PlayerEvent::Pausing { path, position } => {
             s.playing = false;
-            s.position = *position;
+            s.set_position(*position);
             s.duration = path.duration;
         }
         PlayerEvent::EndOfTrack => {
             // no se borran title/track_uri: la siguiente pista llega enseguida y así no parpadea.
             s.playing = false;
-            s.position = Duration::ZERO;
+            s.set_position(Duration::ZERO);
         }
         PlayerEvent::Stopped => {
             let volume = s.volume;
@@ -375,5 +404,23 @@ fn update_status(
             };
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extrapolated_position() {
+        let ms = Duration::from_millis;
+        // paused or never reported: the reported value
+        assert_eq!(extrapolate(ms(10_000), Some(ms(700)), false, ms(60_000)), ms(10_000));
+        assert_eq!(extrapolate(ms(10_000), None, true, ms(60_000)), ms(10_000));
+        // playing: advances with time, capped after reports stop and at the track end
+        assert_eq!(extrapolate(ms(10_000), Some(ms(700)), true, ms(60_000)), ms(10_700));
+        assert_eq!(extrapolate(ms(10_000), Some(ms(9_000)), true, ms(60_000)), ms(10_000) + MAX_EXTRAPOLATION);
+        assert_eq!(extrapolate(ms(59_800), Some(ms(700)), true, ms(60_000)), ms(60_000));
+        assert_eq!(extrapolate(ms(1_000), Some(ms(500)), true, Duration::ZERO), ms(1_500));
     }
 }

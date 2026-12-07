@@ -16,6 +16,45 @@ pub struct Settings {
     pub window_maximized: bool,
     pub last_playlist_uri: Option<String>,
     pub theme_source: String,
+    /// `false` = bajo demanda: al cambiar de canción solo se muestra gratis lo que está en caché.
+    pub translate_auto: bool,
+    /// "deepl" o "libretranslate"
+    pub translate_provider: String,
+    /// si se acaba la cuota del principal, usar el otro
+    pub translate_fallback: bool,
+    /// `false` = modo Rápido (sin transiciones), `true` = Animado
+    pub animations: bool,
+    /// "auto" (from LC_ALL / LC_MESSAGES / LANG), "en" or "es"
+    pub ui_language: String,
+    /// karaoke-style highlight of the word being sung in synced lyrics
+    pub karaoke_words: bool,
+}
+
+pub const UI_LANGUAGES: [&str; 2] = ["en", "es"];
+
+/// POSIX precedence: the first non-empty of LC_ALL, LC_MESSAGES, LANG decides;
+/// its language part (`es` in `es_AR.UTF-8`) picks a UI language, English otherwise.
+fn locale_from_env(lc_all: Option<&str>, lc_messages: Option<&str>, lang: Option<&str>) -> &'static str {
+    let value = [lc_all, lc_messages, lang].into_iter().flatten().find(|v| !v.is_empty()).unwrap_or("");
+    let language = value.split(['_', '.', '@']).next().unwrap_or("").to_ascii_lowercase();
+    UI_LANGUAGES.into_iter().find(|code| *code == language).unwrap_or("en")
+}
+
+/// Maps the `ui_language` setting to a locale code known to `locales/`.
+pub fn resolve_ui_language(setting: &str) -> &'static str {
+    match UI_LANGUAGES.into_iter().find(|code| *code == setting) {
+        Some(code) => code,
+        None => {
+            let get = |k| env::var(k).ok();
+            let (a, m, l) = (get("LC_ALL"), get("LC_MESSAGES"), get("LANG"));
+            locale_from_env(a.as_deref(), m.as_deref(), l.as_deref())
+        }
+    }
+}
+
+/// Sets the process-wide locale used by `t!` in every crate.
+pub fn apply_ui_language(setting: &str) {
+    rust_i18n::set_locale(resolve_ui_language(setting));
 }
 
 pub const DEFAULT_UI_SCALE: f32 = 1.25;
@@ -44,6 +83,12 @@ impl Default for Settings {
             window_maximized: false,
             last_playlist_uri: None,
             theme_source: "dms".to_string(),
+            translate_auto: false,
+            translate_provider: "deepl".to_string(),
+            translate_fallback: false,
+            animations: false,
+            ui_language: "auto".to_string(),
+            karaoke_words: true,
         }
     }
 }
@@ -64,5 +109,29 @@ pub fn load() -> Settings {
 pub fn save(settings: &Settings) {
     if let Ok(json) = serde_json::to_string(settings) {
         let _ = std::fs::write(settings_path(), json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_locale_detection() {
+        assert_eq!(locale_from_env(None, None, Some("es_AR.UTF-8")), "es");
+        assert_eq!(locale_from_env(None, None, Some("en_US.UTF-8")), "en");
+        assert_eq!(locale_from_env(None, Some("es_ES.UTF-8"), Some("en_US.UTF-8")), "es");
+        assert_eq!(locale_from_env(Some("en_GB.UTF-8"), Some("es_ES.UTF-8"), None), "en");
+        assert_eq!(locale_from_env(Some(""), None, Some("es_MX")), "es");
+        assert_eq!(locale_from_env(None, None, Some("C")), "en");
+        assert_eq!(locale_from_env(None, None, None), "en");
+        assert_eq!(locale_from_env(None, None, Some("es")), "es");
+        assert_eq!(locale_from_env(None, None, Some("fr_FR.UTF-8")), "en");
+    }
+
+    #[test]
+    fn explicit_setting_wins() {
+        assert_eq!(resolve_ui_language("en"), "en");
+        assert_eq!(resolve_ui_language("es"), "es");
     }
 }

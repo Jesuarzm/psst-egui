@@ -1,7 +1,7 @@
 # Local PKGBUILD: builds the checkout this file lives in (no source download).
 #   git clone <repo> && cd psst-fork/packaging/arch && makepkg -si
 pkgname=psst-egui
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Lightweight native Spotify client (egui) built on psst-core'
 arch=('x86_64')
@@ -20,6 +20,8 @@ build() {
     # aggressive distro CFLAGS (e.g. CachyOS -march=native) break the
     # assembler step of `ring`; cargo doesn't need them
     unset CFLAGS CXXFLAGS
+    # portable baseline instead of makepkg.conf's `-C target-cpu=native`
+    export RUSTFLAGS="-C opt-level=3 -C target-cpu=x86-64-v3"
     cargo build --release --locked -p psst-egui
 }
 

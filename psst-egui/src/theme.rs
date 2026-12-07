@@ -47,11 +47,11 @@ impl ThemeSource {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            ThemeSource::Default => "Por defecto",
-            ThemeSource::Dms => "DMS",
-            ThemeSource::Gtk3 => "GTK3",
+            ThemeSource::Default => t!("theme.default"),
+            ThemeSource::Dms => "DMS".into(),
+            ThemeSource::Gtk3 => "GTK3".into(),
         }
     }
 }
@@ -200,20 +200,21 @@ fn dms_files() -> Vec<PathBuf> {
 
 fn read_dms_palette() -> Result<Palette, String> {
     let path = home().join(DMS_COLORS_PATH);
-    let raw = fs::read_to_string(&path).map_err(|_| format!("no se encontró {}", tilde(&path)))?;
+    let raw = fs::read_to_string(&path).map_err(|_| t!("theme.not_found", path = tilde(&path)).to_string())?;
     let json: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|_| format!("no se pudo leer {}", tilde(&path)))?;
+        serde_json::from_str(&raw).map_err(|_| t!("theme.unreadable", path = tilde(&path)).to_string())?;
     let mode = json.get("mode").and_then(|m| m.as_str()).unwrap_or("dark");
     let colors = json
         .get("colors")
         .and_then(|c| c.get(mode).or_else(|| c.get("dark")))
-        .ok_or_else(|| format!("{} no trae colores", tilde(&path)))?;
+        .ok_or_else(|| t!("theme.no_colors", path = tilde(&path)).to_string())?;
     let get = |key: &str| colors.get(key).and_then(|v| v.as_str()).and_then(hex_to_color32);
     let first = |keys: &[&str]| keys.iter().find_map(|k| get(k));
 
-    let background = first(&["background", "surface"]).ok_or("faltan colores")?;
-    let text = first(&["on_surface", "on_background"]).ok_or("faltan colores")?;
-    let accent = get("primary").ok_or("faltan colores")?;
+    let missing = || t!("theme.missing_colors").to_string();
+    let background = first(&["background", "surface"]).ok_or_else(missing)?;
+    let text = first(&["on_surface", "on_background"]).ok_or_else(missing)?;
+    let accent = get("primary").ok_or_else(missing)?;
 
     let base = derived(background, text, accent);
     Ok(Palette {
@@ -253,7 +254,7 @@ fn read_gtk_css(path: &Path, css: &mut GtkCss, seen: &mut HashSet<PathBuf>) -> R
         return Ok(());
     }
     css.files.push(path.to_path_buf());
-    let raw = fs::read_to_string(path).map_err(|_| format!("no se encontró {}", tilde(path)))?;
+    let raw = fs::read_to_string(path).map_err(|_| t!("theme.not_found", path = tilde(path)).to_string())?;
     let dir = path.parent().unwrap_or(Path::new("."));
 
     for statement in strip_css_comments(&raw).split(';') {
@@ -363,7 +364,7 @@ fn read_gtk3_palette() -> (Result<Palette, String>, Vec<PathBuf>) {
         css.files.push(gtk3.clone());
     }
     if read_gtk_css(&entry, &mut css, &mut HashSet::new()).is_err() {
-        let msg = format!("no se encontró {} ni {}", tilde(&gtk3), tilde(&gtk4));
+        let msg = t!("theme.neither_found", a = tilde(&gtk3), b = tilde(&gtk4)).to_string();
         return (Err(msg), vec![gtk3, gtk4]);
     }
     let get = |names: &[&str]| names.iter().find_map(|n| resolve_gtk_color(&format!("@{n}"), &css.defs, 0));
@@ -372,7 +373,7 @@ fn read_gtk3_palette() -> (Result<Palette, String>, Vec<PathBuf>) {
         get(&["window_bg_color", "theme_bg_color"]),
         get(&["window_fg_color", "theme_fg_color", "view_fg_color"]),
     ) else {
-        let msg = format!("{} no define colores de ventana", tilde(&entry));
+        let msg = t!("theme.no_window_colors", path = tilde(&entry)).to_string();
         return (Err(msg), css.files);
     };
     let accent = get(&["accent_bg_color", "accent_color", "theme_selected_bg_color"])
@@ -533,13 +534,13 @@ fn reload(ctx: &egui::Context, w: &mut Watcher) {
         }
         Err(reason) => {
             let fallback = if w.loaded {
-                "se mantiene el último tema leído"
+                t!("theme.keeping_last")
             } else {
                 apply_palette(ctx, &read_noctalia_palette().unwrap_or_default());
-                "usando el tema por defecto"
+                t!("theme.using_default")
             };
             w.retry = w.files.iter().any(|(_, seen)| seen.is_some());
-            w.status = Some(format!("{} no disponible ({reason}); {fallback}.", w.source.label()));
+            w.status = Some(t!("theme.unavailable", source = w.source.label(), reason = reason, fallback = fallback).to_string());
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "psst-egui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -24,3 +24,4 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # instancia única (flock) — ya está en el árbol de deps transitivo, no
 # suma nada al binario que no estuviera ya.
 libc = "0.2"
+rust-i18n = "3"

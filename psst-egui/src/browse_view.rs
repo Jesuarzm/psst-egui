@@ -125,7 +125,7 @@ impl App {
 
     pub(crate) fn open_search_playlist(&mut self, hit: PlaylistHit) {
         let Some(mut playlist) = self.rt.block_on(library::playlist_ref(&self.session, &hit.uri)) else {
-            self.toast = Some(("No se pudo abrir la playlist".to_string(), std::time::Instant::now()));
+            self.toast = Some((t!("browse.open_playlist_failed").to_string(), std::time::Instant::now()));
             return;
         };
         if playlist.cover_url.is_none() {
@@ -191,7 +191,7 @@ impl App {
 
     pub(crate) fn browse_view(&mut self, ui: &mut egui::Ui) -> bool {
         let mut actions = Vec::new();
-        if ui.button("← Atrás").on_hover_text("Alt+←").clicked() {
+        if ui.button(t!("browse.back")).on_hover_text("Alt+←").clicked() {
             actions.push(Action::Back);
         }
         ui.add_space(6.0);
@@ -256,7 +256,7 @@ fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
         _ => None,
     };
     let image = a.artist.as_ref().and_then(|h| h.image.as_deref());
-    if header(ui, image, true, &a.name, "Artista", |_| {}, top.is_some()) {
+    if header(ui, image, true, &a.name, &t!("search.artist"), |_| {}, top.is_some()) {
         if let Some(tracks) = top {
             actions.push(Action::Play(tracks.clone(), 0));
         }
@@ -266,7 +266,7 @@ fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
     }
 
     ui.add_space(16.0);
-    title(ui, "Populares");
+    title(ui, &t!("search.popular"));
     match &a.top {
         None if a.error.is_none() => {
             ui.spinner();
@@ -276,7 +276,7 @@ fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
             ui.label(egui::RichText::new(e).weak().small());
         }
         Some(Ok(tracks)) if tracks.is_empty() => {
-            ui.label(egui::RichText::new("Sin canciones populares.").weak());
+            ui.label(egui::RichText::new(t!("search.no_popular")).weak());
         }
         Some(Ok(tracks)) => {
             for (i, t) in tracks.iter().enumerate() {
@@ -286,9 +286,9 @@ fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
     }
 
     ui.add_space(16.0);
-    title(ui, "Discografía");
+    title(ui, &t!("browse.discography"));
     if a.albums.items.is_empty() && !a.albums_loading {
-        ui.label(egui::RichText::new("Sin álbumes.").weak());
+        ui.label(egui::RichText::new(t!("browse.no_albums")).weak());
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
@@ -302,7 +302,7 @@ fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
     ui.add_space(8.0);
     if a.albums_loading {
         ui.spinner();
-    } else if a.albums.has_more() && ui.button("Ver más").clicked() {
+    } else if a.albums.has_more() && ui.button(t!("common.see_more")).clicked() {
         actions.push(Action::MoreAlbums);
     }
 }
@@ -313,13 +313,13 @@ fn album_view(ui: &mut egui::Ui, a: &AlbumScreen, actions: &mut Vec<Action>) {
         Some(Ok(tracks)) if !tracks.is_empty() => Some(tracks),
         _ => None,
     };
-    let mut meta = String::from("Álbum");
+    let mut meta = t!("browse.album").to_string();
     if let Some(year) = album.year {
         meta.push_str(&format!(" · {year}"));
     }
     if let Some(tracks) = tracks {
         let total: std::time::Duration = tracks.iter().map(|t| t.duration).sum();
-        meta.push_str(&format!(" · {} canciones · {}", tracks.len(), fmt_total_duration(total)));
+        meta.push_str(&format!(" · {}", t!("browse.album_summary", count = tracks.len(), duration = fmt_total_duration(total))));
     }
     let artist_uris = tracks.and_then(|t| t.first()).map(|t| t.artist_uris.clone()).unwrap_or_default();
     let mut artist_clicked = None;
@@ -398,7 +398,7 @@ fn header(
             extra(ui);
             ui.label(egui::RichText::new(meta).weak());
             ui.add_space(6.0);
-            if can_play && play_button(ui, 22.0).on_hover_text("Reproducir").clicked() {
+            if can_play && play_button(ui, 22.0).on_hover_text(t!("common.play")).clicked() {
                 play = true;
             }
         });

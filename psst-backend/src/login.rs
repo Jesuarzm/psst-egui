@@ -46,7 +46,7 @@ impl PendingLogin {
             .map_err(|e| e.to_string())?;
         // `exchange_session_code_for_token` hace `expect` si Spotify lo rechaza
         let token = std::panic::catch_unwind(|| oauth::exchange_session_code_for_token(PORT, code, self.verifier))
-            .map_err(|_| "Spotify rechazó el código de login".to_string())?;
+            .map_err(|_| t!("backend.login_code_rejected").to_string())?;
 
         // el handshake con el AP falla a veces de forma transitoria
         let mut last_error = String::new();
@@ -64,6 +64,6 @@ impl PendingLogin {
                 Err(e) => last_error = e.to_string(),
             }
         }
-        Err(format!("no se pudo iniciar sesión: {last_error}"))
+        Err(t!("backend.login_failed", error = last_error).to_string())
     }
 }

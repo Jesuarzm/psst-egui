@@ -20,13 +20,16 @@ It is a fork of [jpochyla/psst](https://github.com/jpochyla/psst). The audio eng
 - **Global search**: press Enter in the search box to search Spotify. Results are split into chips (All, Songs, Artists, Albums, Playlists) with a best-result card and "See all" paging. Artist and album pages open in place, artist names are links everywhere, and Back (`Alt+←`) returns to where you were.
 - **Likes and playlists**: heart any track, add it to one of your own playlists (`+` in the player bar or right-click).
 - **Now Playing panel**: large cover, track info and the upcoming queue; click a queued track to jump to it.
-- **Lyrics**: karaoke-style, synced view (🎤 in the player bar) with translation to 10 languages (via DeepL) and **pronunciation** in Latin letters — romaji for Japanese, pinyin for Chinese.
+- **Lyrics**: karaoke-style, synced view (🎤 in the player bar), with plain lyrics shown when no timing is available. When Spotify has none, they come from [LRCLIB](https://lrclib.net); the source is shown under the title. The word being sung is highlighted karaoke-style: a smooth sweep in Animated mode, whole words in Fast mode. Word timing comes from the source when it has it (enhanced LRC, Spotify syllable sync) and is estimated from the line timing otherwise; it can be turned off in Settings → Lyrics and translation. Lyrics load in the background, retry on network errors and are cached on disk.
+- **Translation** to 10 languages via DeepL or LibreTranslate, with optional fallback to the other provider when the quota runs out. On-demand by default (only already-saved translations show up automatically, so no quota is spent while browsing), translations are cached per line, and lyrics already in the target language are left as they are. Plus **pronunciation** in Latin letters: romaji for Japanese, pinyin for Chinese.
+- **Fast / Animated mode**: *Fast* keeps repaints to a minimum; *Animated* adds smooth lyric scrolling, panel and notification fades and a cover crossfade.
 - **Desktop integration**: MPRIS with all artists and the album (media keys, `playerctl`, shell widgets), app volume kept in sync with PipeWire/PulseAudio (change it from pavucontrol or your shell and the slider follows), and a fixed window class (`psst-egui`) for window rules.
+- **English and Spanish UI**: follows the system locale (`LC_ALL` / `LC_MESSAGES` / `LANG`) or can be set in Settings → Interface; switching applies instantly.
 - **Remembers your session**: last playlist/track/position (resumes paused), volume, window size and position, UI scale and panel state.
 - **Fast start**: the window opens instantly and connects in the background. The playlist sidebar is cached on disk and shows up right away, then refreshes in the background, fetching only the playlists that changed. First-run login and settings live inside the app.
 - **Housekeeping**: the audio cache is capped at 2 GB (oldest tracks are dropped at startup); playlist covers are cached and pruned automatically.
 - **Theming**: three color sources, picked in Settings and reloaded live when the files change:
-  - *Por defecto*: the [noctalia](https://github.com/noctalia-dev) palette from kitty's generated theme (`~/.config/kitty/themes/noctalia.conf`), or a neutral dark palette without it.
+  - *Default*: the [noctalia](https://github.com/noctalia-dev) palette from kitty's generated theme (`~/.config/kitty/themes/noctalia.conf`), or a neutral dark palette without it.
   - *DMS*: the wallpaper colors from `~/.cache/dms/dms-colors.json`.
   - *GTK3*: `@define-color` entries in `~/.config/gtk-3.0/gtk.css` (falls back to `gtk-4.0/gtk.css`).
 
@@ -71,11 +74,11 @@ You need a recent stable Rust toolchain, `pkg-config`, and development headers f
 
 ## First run
 
-1. Launch `psst-egui` and press **Iniciar sesión con Spotify**. Your browser opens to authorize the app; a second authorization follows for the library session. Copy-paste links are shown if the browser doesn't open.
-2. Optional, in **Ajustes (⚙)**:
-   - **Interfaz**: UI scale and the color source (see *Theming*).
-   - **DeepL**: paste a free [API key](https://www.deepl.com/pro-api) to enable lyric translation.
-   - **Search**: create an app on the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add the Redirect URI shown in the settings window (`http://127.0.0.1:8888/login`), paste its Client ID and press *Conectar*. Without it, the search box only filters the current playlist. Apps in *development mode* get a reduced Web API (smaller pages, no artist top tracks); the client works around it.
+1. Launch `psst-egui` and press **Log in with Spotify**. Your browser opens to authorize the app; a second authorization follows for the library session. Copy-paste links are shown if the browser doesn't open.
+2. Optional, in **Settings (⚙)**:
+   - **Interface**: language, UI scale, color source (see *Theming*) and Fast / Animated mode.
+   - **Translation**: paste a free DeepL [API key](https://www.deepl.com/pro-api) and/or the URL of a [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) instance, pick the provider and whether every song is translated automatically.
+   - **Search**: create an app on the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add the Redirect URI shown in the settings window (`http://127.0.0.1:8888/login`), paste its Client ID and press *Connect*. Without it, the search box only filters the current playlist. Apps in *development mode* get a reduced Web API (smaller pages, no artist top tracks); the client works around it.
 
 Credentials and keys are stored **in plain text** in `~/.config/Psst/config.json` (shared with `psst-gui`); other state (settings, resume point, track and playlist caches, audio cache) lives in `~/.cache/psst-tui/`, and the library session in `~/.cache/spotify-client/`.
 
@@ -108,9 +111,21 @@ Notes:
 - Distro-wide aggressive `CFLAGS` (e.g. CachyOS `-march=native`) can break the assembler step of `ring`; the PKGBUILD unsets them for the build.
 - Korean pronunciation is intentionally not implemented (the only available crate is GPL-3.0).
 
+## Translations
+
+All UI text lives in `locales/<code>.yml` at the repository root and is looked up with `t!("section.key")` from [`rust-i18n`](https://github.com/longbridge/rust-i18n). Both crates load the same files, so backend error messages shown in the UI are translated too. Missing keys fall back to English.
+
+To add a language:
+
+1. Copy `locales/en.yml` to `locales/<code>.yml` (e.g. `fr.yml`) and translate the values. Keep the keys and the `%{placeholders}` unchanged.
+   Set `language_name` to the language's own name (e.g. "Français"); the selector in Settings shows it.
+2. Add the code to `UI_LANGUAGES` in `psst-backend/src/settings.rs`; a system locale with that language (e.g. `fr_FR.UTF-8`) then selects it automatically.
+3. Run `cargo test -p psst-backend`: it checks that every locale file has the same keys and placeholders as `en.yml`.
+
 ## Troubleshooting
 
 - `PSST_DEBUG_REPAINT=1 psst-egui` prints to stderr why each frame was drawn — useful if the app uses CPU while idle.
+- `PSST_DEBUG_FPS=1 psst-egui` prints once a second the frame rate, the longest gap between two frames and the time spent building each frame — transitions in Animated mode should run at the display rate.
 - Every thread is named, so `pidstat -t -p $(pgrep -x psst-egui)` shows which part is busy.
 - Playlist loading reports failures on stderr (`playlists: …`).
 
