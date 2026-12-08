@@ -246,6 +246,26 @@ pub fn cached_playlists(username: &str) -> Option<Vec<PlaylistRef>> {
     Some(out)
 }
 
+/// Puts `playlist` in the on-disk list (replacing the entry with the same URI, or at the end)
+/// after a change made from the app, so a restart shows it before the next refresh.
+pub fn cache_upsert(username: &str, playlist: &PlaylistRef) {
+    let Some(mut cache) = load_playlist_cache(username) else { return };
+    // empty revision: the next refresh fetches it again
+    let entry = CachedPlaylist::new(playlist.clone(), String::new());
+    match cache.playlists.iter_mut().find(|p| p.uri == playlist.uri) {
+        Some(existing) => *existing = entry,
+        None => cache.playlists.push(entry),
+    }
+    persist_playlist_cache(&cache);
+}
+
+/// Drops `uri` from the on-disk list.
+pub fn cache_remove(username: &str, uri: &str) {
+    let Some(mut cache) = load_playlist_cache(username) else { return };
+    cache.playlists.retain(|p| p.uri != uri);
+    persist_playlist_cache(&cache);
+}
+
 pub async fn refresh_playlists(session: &Session) -> Option<Vec<PlaylistRef>> {
     let username = session.username();
     let old_list = load_playlist_cache(&username).map(|c| c.playlists).unwrap_or_default();

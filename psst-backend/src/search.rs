@@ -153,6 +153,27 @@ pub fn webapi_configured() -> bool {
     webapi_client_id().is_some() && stored_token().is_some()
 }
 
+/// Scopes that editing playlists needs.
+const EDIT_SCOPES: [&str; 4] = ["playlist-modify-public", "playlist-modify-private", "ugc-image-upload", "user-library-modify"];
+
+/// Edit scopes the stored Web API token lacks; empty when not connected (nothing to reconnect).
+pub fn webapi_missing_edit_scopes() -> Vec<&'static str> {
+    let Some(token) = stored_token() else { return Vec::new() };
+    missing_scopes(token.scope.as_deref())
+}
+
+fn missing_scopes(granted: Option<&str>) -> Vec<&'static str> {
+    match granted {
+        Some(granted) => {
+            let granted: Vec<&str> = granted.split_whitespace().collect();
+            EDIT_SCOPES.into_iter().filter(|s| !granted.contains(s)).collect()
+        }
+        // stored before scopes were kept: it was requested with the old list, which had all
+        // of them but the cover upload
+        None => vec!["ugc-image-upload"],
+    }
+}
+
 pub fn disconnect_webapi() {
     config::set_value("webapi_token", None);
     clear_user_name_cache();
@@ -165,7 +186,11 @@ pub fn webapi_token_if_available() -> Option<String> {
     }
     let client_id = webapi_client_id()?;
     let refresh_token = token.refresh_token.clone()?;
-    let new_token = oauth::refresh_webapi_token(&client_id, &refresh_token).ok()?;
+    let mut new_token = oauth::refresh_webapi_token(&client_id, &refresh_token).ok()?;
+    // a refresh may leave the scopes out: they don't change, keep the known ones
+    if new_token.scope.is_none() {
+        new_token.scope = token.scope.clone();
+    }
     let access_token = new_token.access_token.clone();
     store_token(&new_token);
     Some(access_token)
@@ -787,4 +812,17 @@ pub fn display_name_for(session: &Session, rt: &Handle, user_id: &str, is_self: 
         }
     }
     result
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::missing_scopes;
+
+    #[test]
+    fn edit_scopes() {
+        let all = "playlist-modify-public playlist-modify-private ugc-image-upload user-library-modify streaming";
+        assert!(missing_scopes(Some(all)).is_empty());
+        assert_eq!(missing_scopes(Some("playlist-modify-public user-library-modify")), ["playlist-modify-private", "ugc-image-upload"]);
+        assert_eq!(missing_scopes(None), ["ugc-image-upload"]);
+    }
 }

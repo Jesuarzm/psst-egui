@@ -1,13 +1,28 @@
 use std::sync::mpsc;
 
 use eframe::egui;
-use psst_backend::{login, search, settings, translate};
+use psst_backend::{login, search, settings, translate, updates};
 
 use crate::theme::{self, ThemeSource};
 
 const DEEPL_URL: &str = "https://www.deepl.com/pro-api";
 const LIBRETRANSLATE_URL: &str = "https://github.com/LibreTranslate/LibreTranslate";
 const DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
+const UPSTREAM_URL: &str = "https://github.com/jpochyla/psst";
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Short hash of the commit built (`-modified` with local changes); empty when built
+/// without git, e.g. from a release source archive.
+const COMMIT: &str = git_version::git_version!(args = ["--always", "--exclude=*", "--dirty=-modified"], fallback = "");
+
+/// "Check for updates", only when pressed.
+enum UpdateCheck {
+    Idle,
+    Checking(mpsc::Receiver<Result<String, String>>),
+    UpToDate,
+    Newer(String),
+    Failed(String),
+}
 
 /// Preferences stored in settings.json and edited here.
 #[derive(Clone, Copy, PartialEq)]
@@ -34,6 +49,7 @@ enum Status {
     LibreSaved,
     CompleteLoginInBrowser,
     UserNamesCleared,
+    VersionInfoCopied,
 }
 
 impl Status {
@@ -45,6 +61,7 @@ impl Status {
             Status::LibreSaved => t!("settings.libre_saved_msg").to_string(),
             Status::CompleteLoginInBrowser => t!("login.complete_in_browser").to_string(),
             Status::UserNamesCleared => t!("settings.user_names_cleared").to_string(),
+            Status::VersionInfoCopied => t!("about.copied").to_string(),
         }
     }
 }
@@ -67,10 +84,12 @@ enum Section {
     Lyrics,
     Search,
     Cache,
+    About,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [Section::Interface, Section::Account, Section::Lyrics, Section::Search, Section::Cache];
+    const ALL: [Section; 6] =
+        [Section::Interface, Section::Account, Section::Lyrics, Section::Search, Section::Cache, Section::About];
 
     fn title(self) -> std::borrow::Cow<'static, str> {
         match self {
@@ -79,6 +98,7 @@ impl Section {
             Section::Lyrics => t!("settings.translation"),
             Section::Search => t!("settings.search"),
             Section::Cache => t!("settings.cache"),
+            Section::About => t!("about.title"),
         }
     }
 }
@@ -95,6 +115,7 @@ pub struct SettingsUi {
     /// la escala se aplica al soltar: cambiar el zoom en pleno arrastre hace saltar el slider.
     scale_input: f32,
     scale_dragging: bool,
+    update_check: UpdateCheck,
 }
 
 impl SettingsUi {
@@ -110,6 +131,7 @@ impl SettingsUi {
             connecting: None,
             scale_input: settings::DEFAULT_UI_SCALE,
             scale_dragging: false,
+            update_check: UpdateCheck::Idle,
         }
     }
 
@@ -129,6 +151,15 @@ impl SettingsUi {
                 }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(300)),
                 Err(mpsc::TryRecvError::Disconnected) => self.connecting = None,
+            }
+        }
+        if let UpdateCheck::Checking(rx) = &self.update_check {
+            match rx.try_recv() {
+                Ok(Ok(tag)) if updates::is_newer(&tag, VERSION) => self.update_check = UpdateCheck::Newer(tag),
+                Ok(Ok(_)) => self.update_check = UpdateCheck::UpToDate,
+                Ok(Err(e)) => self.update_check = UpdateCheck::Failed(e),
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(300)),
+                Err(mpsc::TryRecvError::Disconnected) => self.update_check = UpdateCheck::Idle,
             }
         }
         outcome
@@ -176,6 +207,7 @@ impl SettingsUi {
                     }
                     Section::Lyrics => self.lyrics_section(ui, prefs, &mut outcome),
                     Section::Search => self.search_section(ui, &mut outcome),
+                    Section::About => self.about_section(ui, ui_scale),
                     Section::Cache => {
                         if ui
                             .button(t!("settings.clear_user_names"))
@@ -352,11 +384,65 @@ impl SettingsUi {
         ui.hyperlink_to(t!("settings.libre_link"), LIBRETRANSLATE_URL);
     }
 
+    fn about_section(&mut self, ui: &mut egui::Ui, ui_scale: f32) {
+        // not `strong()`: the theme makes it invisible on a plain background
+        ui.label(egui::RichText::new(format!("psst-egui {VERSION}")).size(18.0));
+        if !COMMIT.is_empty() {
+            ui.label(egui::RichText::new(t!("about.commit", commit = COMMIT)).weak());
+        }
+        ui.add_space(8.0);
+        link(ui, &t!("about.repository"), updates::REPO_URL);
+        link(ui, &t!("about.releases"), &format!("{}/releases", updates::REPO_URL));
+        link(ui, &t!("about.report_issue"), &format!("{}/issues", updates::REPO_URL));
+        ui.add_space(8.0);
+        ui.label(t!("about.license"));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(t!("about.based_on"));
+            link(ui, "psst", UPSTREAM_URL);
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.button(t!("about.copy_info")).on_hover_text(t!("about.copy_info_tooltip")).clicked() {
+                let info = version_info(ui_scale, ui.ctx().pixels_per_point());
+                ui.output_mut(|o| o.copied_text = info);
+                self.status = Some(Status::VersionInfoCopied);
+            }
+            let checking = matches!(self.update_check, UpdateCheck::Checking(_));
+            if ui.add_enabled(!checking, egui::Button::new(t!("about.check_updates"))).clicked() {
+                let (tx, rx) = mpsc::channel();
+                let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+                    let _ = tx.send(updates::latest_release());
+                });
+                self.update_check = UpdateCheck::Checking(rx);
+            }
+        });
+        match &self.update_check {
+            UpdateCheck::Idle => {}
+            UpdateCheck::Checking(_) => {
+                ui.label(egui::RichText::new(t!("about.checking")).weak());
+            }
+            UpdateCheck::UpToDate => {
+                ui.label(t!("about.up_to_date", version = VERSION));
+            }
+            UpdateCheck::Newer(tag) => {
+                ui.label(egui::RichText::new(t!("about.newer", version = tag)).color(ui.visuals().hyperlink_color));
+                link(ui, &t!("about.download"), &format!("{}/releases/latest", updates::REPO_URL));
+            }
+            UpdateCheck::Failed(e) => {
+                ui.label(egui::RichText::new(t!("about.check_failed", error = e)).color(ui.visuals().warn_fg_color));
+            }
+        }
+    }
+
     fn search_section(&mut self, ui: &mut egui::Ui, outcome: &mut Outcome) {
         let configured = search::webapi_configured();
         ui.label(
             egui::RichText::new(if configured { t!("settings.search_connected") } else { t!("settings.search_not_connected") }).weak(),
         );
+        if configured && !search::webapi_missing_edit_scopes().is_empty() {
+            ui.label(egui::RichText::new(t!("settings.search_reconnect")).color(ui.visuals().warn_fg_color));
+        }
         ui.add_space(6.0);
         ui.label(t!("settings.search_step1"));
         ui.horizontal(|ui| {
@@ -390,4 +476,39 @@ impl SettingsUi {
             }
         });
     }
+}
+
+/// A link opened with the desktop's handler (`xdg-open`); the URL shows on hover.
+fn link(ui: &mut egui::Ui, text: &str, url: &str) {
+    let text = egui::RichText::new(text).color(ui.visuals().hyperlink_color);
+    if ui.link(text).on_hover_text(url).clicked() {
+        let _ = open::that_detached(url);
+    }
+}
+
+/// The session: Wayland, X11 or XWayland (forced with `WINIT_UNIX_BACKEND=x11`), plus the desktop.
+fn session_kind() -> String {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty());
+    let forced_x11 = std::env::var("WINIT_UNIX_BACKEND").is_ok_and(|v| v == "x11");
+    let kind = match (set("WAYLAND_DISPLAY"), forced_x11, set("DISPLAY")) {
+        (true, false, _) => "Wayland",
+        (true, true, _) => "XWayland",
+        (false, _, true) => "X11",
+        _ => "unknown",
+    };
+    match std::env::var("XDG_CURRENT_DESKTOP") {
+        Ok(desktop) if !desktop.is_empty() => format!("{kind} ({desktop})"),
+        _ => kind.to_string(),
+    }
+}
+
+/// For bug reports. Kept in English whatever the UI language, so any report reads the same.
+fn version_info(ui_scale: f32, pixels_per_point: f32) -> String {
+    let commit = if COMMIT.is_empty() { "unknown" } else { COMMIT };
+    format!(
+        "psst-egui {VERSION}\ncommit: {commit}\nos: {} {}\nsession: {}\nui scale: {ui_scale:.2} (pixels per point {pixels_per_point:.2})\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        session_kind(),
+    )
 }

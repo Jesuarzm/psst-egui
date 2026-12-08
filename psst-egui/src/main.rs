@@ -9,8 +9,11 @@ mod fonts;
 mod image_cache;
 mod karaoke;
 mod lyrics_anim;
+mod overlay;
+mod playlist_edit;
 mod search_view;
 mod settings_ui;
+mod sidebar;
 mod theme;
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +28,7 @@ use psst_backend::{
     login,
     lyrics::{self, LyricLine},
     mpris,
-    playback::{Playback, QueueTrack},
+    playback::{Playback, QueueSource, QueueTrack},
     resume, romanize, search, settings, sysvolume::SystemVolume, translate,
 };
 
@@ -133,9 +136,14 @@ fn fmt_total_duration(d: std::time::Duration) -> String {
 }
 
 /// Se aplica después de dibujar: los closures de egui ya tienen `self` prestado.
-enum RowAction {
+pub(crate) enum RowAction {
     ToggleLike(String),
     AddToPlaylist {
+        playlist_uri: String,
+        playlist_name: String,
+        track_uri: String,
+    },
+    RemoveFromPlaylist {
         playlist_uri: String,
         playlist_name: String,
         track_uri: String,
@@ -149,6 +157,11 @@ enum ActionKind {
         playlist_name: String,
         track_uri: String,
     },
+    RemoveFromPlaylist {
+        playlist_uri: String,
+        playlist_name: String,
+        track_uri: String,
+    },
 }
 
 struct ActionResult {
@@ -156,11 +169,13 @@ struct ActionResult {
     result: Result<(), String>,
 }
 
+/// `current`: the own playlist (URI, name) the track is listed in, to offer removing it.
 fn track_context_menu(
     ui: &mut egui::Ui,
     track_uri: &str,
     liked: bool,
     own_playlists: &[(String, String)],
+    current: Option<&(String, String)>,
     out: &mut Vec<RowAction>,
 ) {
     let label = if liked { t!("liked.menu_remove") } else { t!("liked.menu_add") };
@@ -183,6 +198,32 @@ fn track_context_menu(
             }
         }
     });
+    if let Some((uri, name)) = current {
+        if ui.button(t!("menu.remove_from_playlist")).clicked() {
+            out.push(RowAction::RemoveFromPlaylist {
+                playlist_uri: uri.clone(),
+                playlist_name: name.clone(),
+                track_uri: track_uri.to_string(),
+            });
+            ui.close_menu();
+        }
+    }
+}
+
+/// Right-click menu for track rows outside the playlist table (search results, albums,
+/// artists); the chosen actions are applied after drawing.
+pub(crate) struct TrackMenu<'a> {
+    pub own: &'a [(String, String)],
+    pub liked: &'a HashSet<String>,
+    pub out: Vec<RowAction>,
+}
+
+impl TrackMenu<'_> {
+    pub fn attach(&mut self, response: &egui::Response, track_uri: &str) {
+        response.context_menu(|ui| {
+            track_context_menu(ui, track_uri, self.liked.contains(track_uri), self.own, None, &mut self.out);
+        });
+    }
 }
 
 struct App {
@@ -285,6 +326,17 @@ struct App {
     thumb_rx: std::sync::mpsc::Receiver<(FileId, Option<(Vec<u8>, u32, u32)>)>,
     playlists_rx: std::sync::mpsc::Receiver<Vec<PlaylistRef>>,
     last_meta_rev: u64,
+    sidebar: sidebar::Sidebar,
+    /// how the side panels fit the window this frame
+    narrow: overlay::NarrowLayout,
+    /// playlist sidebar shown over the lyrics view
+    playlists_overlay: bool,
+    playlist_dialog: Option<playlist_edit::Dialog>,
+    edit_tx: UiSender<playlist_edit::EditMsg>,
+    edit_rx: std::sync::mpsc::Receiver<playlist_edit::EditMsg>,
+    playlists_tx: UiSender<Vec<PlaylistRef>>,
+    /// playlists created or removed here that a refresh may not reflect yet
+    local_changes: Vec<(String, Option<PlaylistRef>)>,
 }
 
 impl App {
@@ -325,6 +377,9 @@ impl App {
         ui.horizontal(|ui| {
             if let Some(texture) = self.playlist_textures.get(&p.uri) {
                 ui.add(egui::Image::new(texture).max_size(egui::vec2(cover_size, cover_size)).rounding(theme::rounding()));
+            } else if p.uri == psst_backend::playlist_order::LIKED_URI {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(cover_size, cover_size), egui::Sense::hover());
+                sidebar::paint_liked_cover(ui, rect, theme::rounding().nw);
             } else if let Some(url) = &p.cover_url {
                 ui.add(
                     image_cache::image(url)
@@ -332,7 +387,8 @@ impl App {
                         .rounding(theme::rounding()),
                 );
             } else {
-                ui.add_space(cover_size);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(cover_size, cover_size), egui::Sense::hover());
+                self.paint_playlist_cover(ui, p, rect, theme::rounding().nw);
             }
             ui.add_space(10.0);
             ui.vertical(|ui| {
@@ -383,7 +439,7 @@ impl App {
             .collect()
     }
 
-    fn apply_row_action(&mut self, action: RowAction) {
+    pub(crate) fn apply_row_action(&mut self, action: RowAction) {
         match action {
             RowAction::ToggleLike(uri) => {
                 let liked = !self.liked.contains(&uri);
@@ -396,6 +452,9 @@ impl App {
             }
             RowAction::AddToPlaylist { playlist_uri, playlist_name, track_uri } => {
                 self.spawn_action(ActionKind::AddToPlaylist { playlist_uri, playlist_name, track_uri });
+            }
+            RowAction::RemoveFromPlaylist { playlist_uri, playlist_name, track_uri } => {
+                self.spawn_action(ActionKind::RemoveFromPlaylist { playlist_uri, playlist_name, track_uri });
             }
         }
     }
@@ -410,10 +469,41 @@ impl App {
                     ActionKind::AddToPlaylist { playlist_uri, track_uri, .. } => {
                         actions::add_to_playlist(&token, playlist_uri, track_uri)
                     }
+                    ActionKind::RemoveFromPlaylist { playlist_uri, track_uri, .. } => {
+                        actions::remove_from_playlist(&token, playlist_uri, track_uri)
+                    }
                 },
             };
             let _ = tx.send(ActionResult { kind, result });
         });
+    }
+
+    /// After removing `track_uri` from a playlist: drop it from the loaded list and the count.
+    fn track_removed(&mut self, playlist_uri: &str, track_uri: &str) {
+        let mut removed = 0;
+        if self.loaded_playlist_uri.as_deref() == Some(playlist_uri) {
+            let before = self.tracks.len();
+            self.tracks.retain(|t| t.uri != track_uri);
+            removed = before - self.tracks.len();
+            self.order_cache = None;
+        }
+        if let Some(p) = self.playlists.iter_mut().find(|p| p.uri == playlist_uri) {
+            p.track_count = (p.track_count - removed.max(1) as i32).max(0);
+            let p = p.clone();
+            library::cache_upsert(&self.session.username(), &p);
+        }
+    }
+
+    /// The loaded playlist as (URI, name) when it is the user's own, for "Remove from this playlist".
+    fn loaded_own_playlist(&self) -> Option<(String, String)> {
+        let uri = self.loaded_playlist_uri.as_deref()?;
+        let p = self.playlists.iter().find(|p| p.uri == uri)?;
+        self.is_own_playlist(p).then(|| (p.uri.clone(), playlist_name(&p.name).into_owned()))
+    }
+
+    /// Re-reads the playlist list from Spotify a little later, after a change made here.
+    fn refresh_playlists_soon(&self) {
+        refresh_playlists(&self.rt, self.session.clone(), self.playlists_tx.clone(), &[3, 10, 30]);
     }
 
     fn sync_backfilled_artists(&mut self) {
@@ -497,6 +587,9 @@ impl App {
         if ctrl(Key::R) {
             self.toggle_now_playing();
         }
+        if ctrl(Key::B) {
+            self.toggle_playlists_compact();
+        }
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -568,6 +661,13 @@ impl App {
                 }
                 (ActionKind::AddToPlaylist { playlist_name, .. }, Err(e)) => {
                     t!("toast.add_failed", name = playlist_name, error = e).to_string()
+                }
+                (ActionKind::RemoveFromPlaylist { playlist_uri, playlist_name, track_uri }, Ok(())) => {
+                    self.track_removed(&playlist_uri, &track_uri);
+                    t!("toast.removed_from", name = playlist_name).to_string()
+                }
+                (ActionKind::RemoveFromPlaylist { playlist_name, .. }, Err(e)) => {
+                    t!("toast.remove_failed", name = playlist_name, error = e).to_string()
                 }
             };
             let msg: String = msg.chars().take(160).collect();
@@ -907,6 +1007,8 @@ impl App {
             animations: self.animations,
             ui_language: self.ui_language.to_string(),
             karaoke_words: self.karaoke_words,
+            playlist_sort: self.sidebar.sort.as_setting().to_string(),
+            playlists_compact: self.sidebar.compact,
         }
     }
 
@@ -955,17 +1057,12 @@ impl App {
     }
 
     fn update_min_window_size(&mut self, ctx: &egui::Context) {
-        let extra = if self.now_playing_open { NOW_PLAYING_MIN_WIDTH } else { 0.0 };
-        let min = (MIN_LAYOUT + egui::vec2(extra, 0.0)) * self.ui_scale;
+        // Now Playing adds nothing: when it doesn't fit beside the main view it becomes an overlay
+        let min = MIN_LAYOUT * self.ui_scale;
         if self.min_size_sent != Some(min) {
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
             self.min_size_sent = Some(min);
         }
-    }
-
-    /// En mosaico (Hyprland) el compositor puede ignorar el tamaño mínimo: el panel se oculta solo.
-    fn now_playing_fits(ctx: &egui::Context) -> bool {
-        ctx.screen_rect().width() >= MIN_LAYOUT.x + NOW_PLAYING_MIN_WIDTH
     }
 
     fn settings_prefs(&self) -> settings_ui::Prefs {
@@ -1072,44 +1169,61 @@ impl App {
         }
     }
 
-    fn now_playing_panel(&mut self, ctx: &egui::Context) {
-        let open = self.now_playing_open && Self::now_playing_fits(ctx);
-        if !open && !self.animations {
-            return;
-        }
-        if open {
+    /// Side panel when it fits; otherwise an overlay over the main view (see [`overlay`]).
+    fn now_playing_panel(&mut self, ctx: &egui::Context, region: egui::Rect) {
+        let as_overlay = self.narrow.now_playing_overlay;
+        let open = self.now_playing_open && !as_overlay;
+        let overlay_open = self.now_playing_open && as_overlay;
+        if self.now_playing_open {
             self.drain_thumbnails(ctx);
+        }
+        let animations = self.animations;
+        let close = overlay::show(
+            ctx,
+            egui::Id::new("now_playing_overlay"),
+            overlay_open,
+            animations,
+            region,
+            overlay::Side::Right,
+            NOW_PLAYING_OVERLAY_WIDTH,
+            |ui| self.now_playing_contents(ui),
+        );
+        if close {
+            self.toggle_now_playing();
+        }
+        if !open && !animations {
+            return;
         }
         let frame = egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(14.0, 10.0));
         let panel = egui::SidePanel::right("now_playing_panel")
             .resizable(true)
             .default_width(320.0)
-            .width_range(260.0..=560.0)
+            .width_range(NOW_PLAYING_MIN_WIDTH..=560.0)
             .frame(frame);
-        let animations = self.animations;
-        let contents = |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                // nada de `.strong()` en este panel: queda invisible con este tema.
-                let text = ui.visuals().text_color();
-                ui.label(egui::RichText::new(t!("now_playing.title")).size(16.0).color(text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new("×").size(18.0)).frame(false))
-                        .on_hover_text(t!("now_playing.close"))
-                        .clicked()
-                    {
-                        self.toggle_now_playing();
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            self.now_playing_content(ui);
-        };
         if animations {
-            panel.show_animated(ctx, open, contents);
+            panel.show_animated(ctx, open, |ui| self.now_playing_contents(ui));
         } else {
-            panel.show(ctx, contents);
+            panel.show(ctx, |ui| self.now_playing_contents(ui));
         }
+    }
+
+    fn now_playing_contents(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // nada de `.strong()` en este panel: queda invisible con este tema.
+            let text = ui.visuals().text_color();
+            ui.label(egui::RichText::new(t!("now_playing.title")).size(16.0).color(text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("×").size(18.0)).frame(false))
+                    .on_hover_text(t!("now_playing.close"))
+                    .clicked()
+                {
+                    self.toggle_now_playing();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        self.now_playing_content(ui);
     }
 
     fn now_playing_content(&mut self, ui: &mut egui::Ui) {
@@ -1406,6 +1520,18 @@ impl App {
             }
         }
         self.playlists = playlists;
+        // Spotify's list can lag behind a change made here: keep it until it shows up
+        self.local_changes.retain(|(uri, created)| match created {
+            Some(p) if !self.playlists.iter().any(|q| &q.uri == uri) => {
+                self.playlists.push(p.clone());
+                true
+            }
+            None if self.playlists.iter().any(|q| &q.uri == uri) => {
+                self.playlists.retain(|q| &q.uri != uri);
+                true
+            }
+            _ => false,
+        });
         self.selected_playlist = selected_uri.and_then(|uri| self.playlists.iter().position(|p| p.uri == uri));
         self.load_playlist_covers(ctx);
     }
@@ -1474,14 +1600,23 @@ impl App {
         if order.is_empty() {
             return;
         }
-        let start = self.playback.pick_start_index(order.len());
-        self.play_ordered(&order, start);
+        // in Random the player picks a track not heard yet this cycle
+        self.play_from(&order, 0, true);
     }
 
+    /// Plays the visible tracks from `display_pos` (the track picked by hand).
     fn play_ordered(&mut self, order: &[usize], display_pos: usize) {
+        self.play_from(order, display_pos, false);
+    }
+
+    fn play_from(&mut self, order: &[usize], display_pos: usize, free_start: bool) {
         self.queue_playlist_uri = self.loaded_playlist_uri.clone();
+        if let Some(uri) = self.queue_playlist_uri.clone() {
+            self.note_playlist_played(&uri);
+        }
         let tracks: Vec<QueueTrack> = order.iter().map(|&i| queue_track_from_ref(&self.tracks[i])).collect();
-        self.playback.load_queue(&tracks, display_pos);
+        let source = QueueSource { playlist: self.queue_playlist_uri.as_deref(), free_start };
+        self.playback.load_queue_from(&tracks, display_pos, source);
     }
 }
 
@@ -1510,9 +1645,11 @@ impl eframe::App for App {
         self.drain_search();
         self.drain_browse();
         self.drain_playlists(ctx);
+        self.drain_edits(ctx);
         self.drain_reload();
         self.sync_backfilled_artists();
         self.show_toast(ctx);
+        self.playlist_dialog_window(ctx);
 
         egui::TopBottomPanel::top("search_bar").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -1592,7 +1729,7 @@ impl eframe::App for App {
                         }
                         let mut out = Vec::new();
                         egui::menu::menu_custom_button(ui, egui::Button::new("+").min_size(bar_btn), |ui| {
-                            track_context_menu(ui, uri, is_liked, &own_playlists, &mut out);
+                            track_context_menu(ui, uri, is_liked, &own_playlists, None, &mut out);
                         });
                         if let Some(action) = out.pop() {
                             bar_action = Some(action);
@@ -1666,11 +1803,7 @@ impl eframe::App for App {
                                 }
                                 if ui
                                     .add_sized(btn_size, egui::SelectableLabel::new(self.now_playing_open, "☰"))
-                                    .on_hover_text(if self.now_playing_open && !App::now_playing_fits(ui.ctx()) {
-                                        t!("now_playing.toggle_no_space")
-                                    } else {
-                                        t!("now_playing.toggle_tooltip")
-                                    })
+                                    .on_hover_text(t!("now_playing.toggle_tooltip"))
                                     .clicked()
                                 {
                                     self.toggle_now_playing();
@@ -1689,8 +1822,25 @@ impl eframe::App for App {
             self.apply_row_action(action);
         }
 
+        // what is left between the top and bottom bars: where side panels and overlays go
+        let region = ctx.available_rect();
+        let sidebar_shown = !self.lyrics_visible && !self.settings_ui.open;
+        let screen = ctx.screen_rect().width();
+        // the panels' real widths (the user may have widened them), not their minimums
+        let now_playing = egui::containers::panel::PanelState::load(ctx, egui::Id::new("now_playing_panel"))
+            .map_or(320.0, |state| state.rect.width())
+            .max(NOW_PLAYING_MIN_WIDTH);
+        let widths = overlay::Widths {
+            central: CENTRAL_MIN_WIDTH,
+            sidebar: self.sidebar_expanded_width(screen),
+            sidebar_compact: sidebar::COMPACT_WIDTH,
+            now_playing,
+        };
+        self.narrow = overlay::NarrowLayout::for_width(screen, &widths, self.now_playing_open, sidebar_shown);
+
         // antes de cualquier CentralPanel: los paneles laterales tienen que reclamar su franja primero.
-        self.now_playing_panel(ctx);
+        self.now_playing_panel(ctx, region);
+        self.playlists_overlay(ctx, region);
 
         let settings_open = self.settings_ui.open;
         self.settings_page(ctx);
@@ -1701,7 +1851,17 @@ impl eframe::App for App {
         if self.lyrics_visible {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let title = self.playback.status.lock().unwrap().title.clone();
-                ui.heading(title.unwrap_or_else(|| t!("lyrics.title").to_string()));
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.playlists_overlay, format!("♫ {}", t!("sidebar.playlists")))
+                        .on_hover_text(t!("lyrics.playlists_tooltip"))
+                        .clicked()
+                    {
+                        self.playlists_overlay = !self.playlists_overlay;
+                    }
+                    ui.add_space(6.0);
+                    ui.heading(title.unwrap_or_else(|| t!("lyrics.title").to_string()));
+                });
                 if let Some(source) = self.lyrics_source {
                     ui.label(egui::RichText::new(source.label()).small().weak());
                 }
@@ -1799,65 +1959,7 @@ impl eframe::App for App {
             return;
         }
 
-        // ancho acotado: sin tope este panel no cede al angostar la ventana.
-        let playlists_max = (ctx.screen_rect().width() * 0.3).max(160.0);
-        egui::SidePanel::left("playlists")
-            .width_range(160.0..=playlists_max)
-            .show(ctx, |ui| {
-                ui.heading(t!("sidebar.playlists"));
-                ui.add_space(4.0);
-
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut clicked = None;
-                    let mut double_clicked = None;
-                    for (i, p) in self.playlists.iter().enumerate() {
-                        let selected = self.selected_playlist == Some(i);
-
-                        // Frame no es clickeable: el `Sense::click()` va con `ui.interact()` sobre su área.
-                        let fill = if selected {
-                            theme::card_fill()
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        let frame = egui::Frame::default()
-                            .fill(fill)
-                            .rounding(theme::rounding())
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    if let Some(texture) = self.playlist_textures.get(&p.uri) {
-                                        ui.add(egui::Image::new(texture).max_size(egui::vec2(32.0, 32.0)).rounding(4.0));
-                                    } else {
-                                        ui.add_space(32.0);
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.add(egui::Label::new(playlist_display_name(p)).truncate());
-                                        if p.track_count > 0 {
-                                            ui.label(
-                                                egui::RichText::new(t!("sidebar.song_count", count = p.track_count))
-                                                    .weak()
-                                                    .small(),
-                                            );
-                                        }
-                                    });
-                                });
-                            });
-                        let response = ui.interact(frame.response.rect, ui.id().with(("playlist", i)), egui::Sense::click());
-                        if response.double_clicked() {
-                            double_clicked = Some(i);
-                        } else if response.clicked() {
-                            clicked = Some(i);
-                        }
-                    }
-                    if let Some(i) = double_clicked {
-                        self.play_playlist_now(i);
-                    } else if let Some(i) = clicked {
-                        self.selected_playlist = Some(i);
-                        self.load_tracks(i);
-                    }
-                });
-            });
+        self.playlists_sidebar(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if !self.nav.is_empty() {
@@ -1888,6 +1990,8 @@ impl eframe::App for App {
 
             let accent = theme::accent_color();
             let own = self.own_playlists();
+            // only in the playlist itself, not in search or browse results
+            let current = if self.nav.is_empty() && !self.search_active() { self.loaded_own_playlist() } else { None };
             let mut pending: Vec<RowAction> = Vec::new();
 
             // anchos fijos y no `Column::auto()`: auto mide solo las filas visibles y las columnas saltaban.
@@ -2006,7 +2110,7 @@ impl eframe::App for App {
                         cells.push(r);
 
                         for r in cells {
-                            r.context_menu(|ui| track_context_menu(ui, &t.uri, is_liked, &own, &mut pending));
+                            r.context_menu(|ui| track_context_menu(ui, &t.uri, is_liked, &own, current.as_ref(), &mut pending));
                         }
                         if row.response().clicked() && !heart_clicked && open_artist.is_none() {
                             clicked = Some(display_pos);
@@ -2087,6 +2191,8 @@ fn build_app(ctx: &egui::Context) -> App {
     let lyrics_tx = UiSender::new(lyrics_tx, ctx);
     let (translation_tx, translation_rx) = std::sync::mpsc::channel();
     let translation_tx = UiSender::new(translation_tx, ctx);
+    let (edit_tx, edit_rx) = std::sync::mpsc::channel();
+    let edit_tx = UiSender::new(edit_tx, ctx);
     let saved_settings = settings::load();
     let mut app = App {
         rt,
@@ -2176,6 +2282,14 @@ fn build_app(ctx: &egui::Context) -> App {
         reload_rx,
         table_top_row: None,
         scroll_to_row: None,
+        sidebar: sidebar::Sidebar::load(&saved_settings.playlist_sort, saved_settings.playlists_compact),
+        narrow: overlay::NarrowLayout::default(),
+        playlists_overlay: false,
+        playlist_dialog: None,
+        edit_tx,
+        edit_rx,
+        playlists_tx: playlists_tx.clone(),
+        local_changes: Vec::new(),
     };
 
     let repaint = {
@@ -2322,6 +2436,10 @@ fn seek_bar(ui: &mut egui::Ui, position: std::time::Duration, duration: std::tim
 
 const MIN_LAYOUT: egui::Vec2 = egui::vec2(560.0, 440.0);
 const NOW_PLAYING_MIN_WIDTH: f32 = 260.0;
+/// Now Playing as an overlay, when it doesn't fit as a side panel
+const NOW_PLAYING_OVERLAY_WIDTH: f32 = 340.0;
+/// narrowest the main view (tracks, lyrics) may get before side panels give way
+const CENTRAL_MIN_WIDTH: f32 = MIN_LAYOUT.x - sidebar::MIN_WIDTH;
 /// largest share of the Now Playing panel height the cover may take
 const NOW_PLAYING_COVER_MAX_HEIGHT: f32 = 0.4;
 

@@ -1,6 +1,9 @@
 use rand::prelude::SliceRandom;
 
-use super::PlaybackItem;
+use super::{
+    shuffle::{smart_order, ShuffleHint},
+    PlaybackItem,
+};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueBehavior {
@@ -18,6 +21,10 @@ pub struct Queue {
     user_items_position: usize,
     positions: Vec<usize>,
     behavior: QueueBehavior,
+    /// one per item when set; empty = plain shuffle
+    hints: Vec<ShuffleHint>,
+    /// hints for the next `fill`, with its `free_start`
+    pending_hints: Option<(Vec<ShuffleHint>, bool)>,
 }
 
 impl Queue {
@@ -29,6 +36,8 @@ impl Queue {
             user_items_position: 0,
             positions: Vec::new(),
             behavior: QueueBehavior::default(),
+            hints: Vec::new(),
+            pending_hints: None,
         }
     }
 
@@ -40,9 +49,24 @@ impl Queue {
 
     pub fn fill(&mut self, items: Vec<PlaybackItem>, position: usize) {
         self.positions.clear();
+        // hints only apply to the queue they were made for
+        let (hints, free_start) = match self.pending_hints.take() {
+            Some((hints, free_start)) if hints.len() == items.len() => (hints, free_start),
+            _ => (Vec::new(), false),
+        };
+        self.hints = hints;
         self.items = items;
         self.position = position;
+        if free_start && self.behavior == QueueBehavior::Random && !self.hints.is_empty() {
+            let order = smart_order(None, &self.hints, &mut rand::rng());
+            self.position = order[0];
+        }
         self.compute_positions();
+    }
+
+    /// Shuffle with memory for the next [`Queue::fill`]; see [`super::shuffle`].
+    pub fn set_shuffle_hints(&mut self, hints: Vec<ShuffleHint>, free_start: bool) {
+        self.pending_hints = Some((hints, free_start));
     }
 
     pub fn add(&mut self, item: PlaybackItem) {
@@ -78,6 +102,12 @@ impl Queue {
         self.positions = (0..self.items.len()).collect();
 
         if let QueueBehavior::Random = self.behavior {
+            if self.hints.len() == self.items.len() && !self.hints.is_empty() {
+                // the current track first, then unheard tracks spread by artist, heard ones last
+                self.positions = smart_order(Some(playlist_position), &self.hints, &mut rand::rng());
+                self.position = 0;
+                return;
+            }
             // Swap the current position with the first item, so we will start from the
             // beginning, with the full queue ahead of us.  Then shuffle the rest of the
             // items and set the position to 0.
@@ -167,5 +197,85 @@ impl Queue {
             QueueBehavior::LoopTrack => self.position,
             QueueBehavior::LoopAll => (self.position + 1) % self.items.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio::normalize::NormalizationLevel,
+        item_id::{ItemId, ItemIdType},
+    };
+
+    fn items(n: usize) -> Vec<PlaybackItem> {
+        (0..n)
+            .map(|i| PlaybackItem {
+                item_id: ItemId::from_base16(&format!("{i:032x}"), ItemIdType::Track).unwrap(),
+                norm_level: NormalizationLevel::None,
+            })
+            .collect()
+    }
+
+    fn hints(heard: &[usize], n: usize) -> Vec<ShuffleHint> {
+        (0..n)
+            .map(|i| ShuffleHint {
+                last_played: heard.iter().position(|&h| h == i).map(|p| p as u64),
+                artist: i as u64,
+            })
+            .collect()
+    }
+
+    fn current(queue: &Queue) -> PlaybackItem {
+        *queue.get_current().unwrap()
+    }
+
+    #[test]
+    fn picked_track_first_and_heard_ones_last() {
+        let all = items(10);
+        let mut queue = Queue::new();
+        queue.set_behaviour(QueueBehavior::Random);
+        queue.set_shuffle_hints(hints(&[2, 6], 10), false);
+        queue.fill(all.clone(), 4);
+        assert_eq!(current(&queue), all[4]);
+        let upcoming = queue.upcoming(50);
+        assert_eq!(upcoming.len(), 9);
+        assert_eq!(&upcoming[7..], &[all[2], all[6]]);
+    }
+
+    #[test]
+    fn free_start_avoids_heard_tracks() {
+        let all = items(5);
+        let mut queue = Queue::new();
+        queue.set_behaviour(QueueBehavior::Random);
+        queue.set_shuffle_hints(hints(&[0, 1, 2, 3], 5), true);
+        queue.fill(all.clone(), 0);
+        assert_eq!(current(&queue), all[4]);
+    }
+
+    #[test]
+    fn switching_behaviour_keeps_the_current_track() {
+        let all = items(8);
+        let mut queue = Queue::new();
+        queue.set_shuffle_hints(hints(&[], 8), false);
+        queue.fill(all.clone(), 3);
+        queue.set_behaviour(QueueBehavior::Random);
+        assert_eq!(current(&queue), all[3]);
+        queue.skip_ahead(2);
+        let playing = current(&queue);
+        queue.set_behaviour(QueueBehavior::Sequential);
+        assert_eq!(current(&queue), playing);
+        let at = all.iter().position(|i| *i == playing).unwrap();
+        assert_eq!(queue.upcoming(50), all[at + 1..].to_vec());
+    }
+
+    #[test]
+    fn hints_for_another_queue_are_ignored() {
+        let mut queue = Queue::new();
+        queue.set_behaviour(QueueBehavior::Random);
+        queue.set_shuffle_hints(hints(&[], 3), true);
+        queue.fill(items(6), 1);
+        assert_eq!(current(&queue), items(6)[1]);
+        assert_eq!(queue.upcoming(50).len(), 5);
     }
 }

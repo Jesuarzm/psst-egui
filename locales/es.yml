@@ -9,6 +9,12 @@ backend:
   spotify_status_reason: "Spotify respondió %{code} %{reason}: %{body}"
   spotify_retry_after: "Spotify pidió esperar %{secs} s (demasiados pedidos)"
   spotify_still_429: "Spotify sigue respondiendo 429 (demasiados pedidos)"
+  webapi_401: "Spotify rechazó el inicio de sesión de la Web API (401). Vuelve a conectarla en Ajustes (⚙)."
+  webapi_403: "Spotify no permite esto (403). Solo puedes editar tus propias playlists, y las apps en modo desarrollo solo funcionan para sus usuarios registrados."
+  webapi_403_scope: "Al inicio de sesión de la Web API le falta un permiso (403). Vuelve a conectarla en Ajustes (⚙) para permitir editar playlists."
+  webapi_429: "Demasiadas peticiones a Spotify (429). Intenta de nuevo en un momento."
+  cover_unreadable: "no se puede leer la imagen (usa un JPEG o PNG)"
+  cover_too_big: "no se puede reducir la imagen lo suficiente para Spotify (256 KB)"
   invalid_playlist_uri: "uri de playlist inválida"
   invalid_track_uri: "uri de track inválida"
   login_code_rejected: "Spotify rechazó el código de login"
@@ -43,7 +49,7 @@ duration:
   minutes: "%{m} min"
 
 liked:
-  playlist_name: "♥ Me gusta"
+  playlist_name: "Me gusta"
   menu_add: "♥ Agregar a Me gusta"
   menu_remove: "♥ Quitar de Me gusta"
   add: "Agregar a Me gusta"
@@ -53,10 +59,13 @@ liked:
   update_failed: "No se pudo actualizar Me gusta: %{error}"
 
 menu:
+  remove_from_playlist: "Quitar de esta playlist"
   add_to_playlist: "Agregar a playlist"
   no_own_playlists: "(no tenés playlists propias)"
 
 toast:
+  removed_from: "Quitado de %{name}"
+  remove_failed: "No se pudo quitar de %{name}: %{error}"
   added_to: "Agregada a %{name}"
   add_failed: "No se pudo agregar a %{name}: %{error}"
   no_webapi_token: "sin token de Web API (hacé una búsqueda una vez para configurarlo)"
@@ -71,6 +80,7 @@ header:
 lyrics:
   title: "Letras"
   toggle_tooltip: "Letras"
+  playlists_tooltip: "Ver las playlists sin salir de las letras"
   nothing_playing: "nada sonando todavía"
   loading: "cargando letra…"
   retrying: "no se pudo cargar la letra, reintentando…"
@@ -96,17 +106,57 @@ now_playing:
   up_next: "A continuación"
   queue_empty: "No hay más canciones en la cola."
   toggle_tooltip: "Panel Reproduciendo (Ctrl+R)"
-  toggle_no_space: "Panel Reproduciendo (Ctrl+R) — falta espacio: agranda la ventana"
 
 top:
   search_hint: "Filtrar la playlist actual, o Enter para buscar en Spotify"
   settings: "Ajustes"
   play_mode: "orden / aleatorio / bucle"
 
+playlist_edit:
+  new_tooltip: "Nueva playlist"
+  create_title: "Nueva playlist"
+  edit_title: "Editar playlist"
+  delete_title: "Eliminar playlist"
+  remove_title: "Quitar de la biblioteca"
+  name: "Nombre"
+  description: "Descripción"
+  cover: "Portada"
+  choose_image: "Elegir imagen…"
+  images: "Imágenes"
+  drop_hint: "o suelta aquí un JPEG o PNG"
+  preparing: "Preparando la imagen…"
+  loading: "Cargando los datos actuales…"
+  create: "Crear"
+  save: "Guardar"
+  cancel: "Cancelar"
+  delete: "Eliminar"
+  remove: "Quitar"
+  menu_edit: "Editar detalles…"
+  menu_delete: "Eliminar playlist…"
+  menu_remove: "Quitar de la biblioteca…"
+  delete_confirm: "¿Eliminar «%{name}»? Desaparece de tu biblioteca en todos tus dispositivos."
+  remove_confirm: "¿Quitar «%{name}» de tu biblioteca? La playlist en sí no cambia."
+  not_connected: "Conecta la Web API en Ajustes (⚙) para crear y editar playlists."
+  reconnect: "Vuelve a conectar la Web API en Ajustes (⚙): cambiar portadas necesita un permiso nuevo."
+  created: "Playlist «%{name}» creada"
+  saved: "Playlist actualizada"
+  deleted: "«%{name}» eliminada"
+  removed: "«%{name}» quitada de tu biblioteca"
+
 sidebar:
   playlists: "Playlists"
   song_count: "%{count} canciones"
   untitled_playlist: "Playlist sin nombre"
+  sort_spotify: "Spotify"
+  sort_recent: "Recientes"
+  sort_custom: "Personalizado"
+  sort_by: "Orden: %{mode}"
+  custom_hint: "Mantén presionada una playlist y arrástrala"
+  reset_order: "Restablecer orden"
+  switched_to_custom: "Orden de playlists cambiado a Personalizado"
+  compact: "Mostrar solo portadas (Ctrl+B)"
+  expand: "Mostrar nombres (Ctrl+B)"
+  auto_compact: "La ventana es demasiado angosta para mostrar los nombres"
 
 tracks:
   heading: "Tracks"
@@ -127,6 +177,7 @@ login:
   copy_address: "Copiar dirección"
 
 settings:
+  search_reconnect: "Vuelve a conectar para conceder los permisos nuevos de edición de playlists y portadas."
   title: "Ajustes"
   back: "← Volver"
   interface: "Interfaz"
@@ -226,3 +277,21 @@ theme:
   keeping_last: "se mantiene el último tema leído"
   using_default: "usando el tema por defecto"
   unavailable: "%{source} no disponible (%{reason}); %{fallback}."
+
+about:
+  title: "Acerca de"
+  commit: "Commit %{commit}"
+  repository: "Código fuente en GitHub"
+  releases: "Versiones y cambios"
+  report_issue: "Reportar un problema"
+  license: "Licencia MIT."
+  based_on: "Basado en"
+  copy_info: "Copiar info de versión"
+  copied: "Info de versión copiada al portapapeles."
+  copy_info_tooltip: "Versión, commit, sesión (Wayland/X11) y escala de la interfaz, para pegar en un reporte de error"
+  check_updates: "Buscar actualizaciones"
+  checking: "Consultando GitHub…"
+  up_to_date: "Tienes la última versión (%{version})."
+  newer: "Hay una versión nueva: %{version}."
+  download: "Descárgala desde GitHub"
+  check_failed: "No se pudo buscar actualizaciones: %{error}"

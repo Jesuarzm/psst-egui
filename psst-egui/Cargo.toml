@@ -1,6 +1,6 @@
 [package]
 name = "psst-egui"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
@@ -25,3 +25,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # suma nada al binario que no estuviera ya.
 libc = "0.2"
 rust-i18n = "3"
+# build commit in Settings → About; already in the tree through psst-core
+git-version = "0.3.9"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

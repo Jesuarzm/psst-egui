@@ -221,8 +221,10 @@ impl App {
     }
 
     pub(crate) fn search_view(&mut self, ui: &mut egui::Ui) -> bool {
+        let own = self.own_playlists();
         let Some(st) = &self.search else { return false };
         let mut actions = Vec::new();
+        let mut menu = crate::TrackMenu { own: &own, liked: &self.liked, out: Vec::new() };
 
         ui.label(egui::RichText::new(t!("search.results_for", query = st.query)).size(20.0));
         ui.add_space(6.0);
@@ -261,14 +263,18 @@ impl App {
                     .id_salt("search_results")
                     .auto_shrink(false)
                     .show(ui, |ui| match st.chip {
-                        Chip::All => all_view(ui, st, page, &mut actions),
+                        Chip::All => all_view(ui, st, page, &mut actions, &mut menu),
                         chip => grid_view(ui, st, page, chip, &mut actions),
                     });
             }
         }
 
+        let picked = menu.out;
         for action in actions {
             self.apply_search_action(action);
+        }
+        for action in picked {
+            self.apply_row_action(action);
         }
         show_table
     }
@@ -312,7 +318,7 @@ impl App {
     }
 }
 
-fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mut Vec<Action>) {
+fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mut Vec<Action>, menu: &mut crate::TrackMenu) {
     if page.is_empty() {
         ui.label(egui::RichText::new(t!("search.no_results", query = st.query)).weak());
         return;
@@ -321,19 +327,19 @@ fn all_view(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mu
     if ui.available_width() > 680.0 {
         ui.columns(2, |cols| {
             best_card(&mut cols[0], st, page, actions);
-            best_tracks(&mut cols[1], st, page, actions);
+            best_tracks(&mut cols[1], st, page, actions, menu);
         });
     } else {
         best_card(ui, st, page, actions);
         ui.add_space(12.0);
-        best_tracks(ui, st, page, actions);
+        best_tracks(ui, st, page, actions, menu);
     }
 
     if matches!(st.best, Best::Artist { .. }) && !page.tracks.items.is_empty() {
         ui.add_space(16.0);
         section_title(ui, &t!("search.songs"), Some(Chip::Tracks), actions);
         for (i, t) in page.tracks.items.iter().take(SUMMARY_TRACKS).enumerate() {
-            result_row(ui, t, Action::PlayResult(i), actions);
+            result_row(ui, t, Action::PlayResult(i), actions, menu);
         }
     }
 
@@ -465,8 +471,9 @@ fn best_card(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &m
     }
 }
 
-fn result_row(ui: &mut egui::Ui, t: &TrackHit, play: Action, actions: &mut Vec<Action>) {
+fn result_row(ui: &mut egui::Ui, t: &TrackHit, play: Action, actions: &mut Vec<Action>, menu: &mut crate::TrackMenu) {
     let (row, artist) = song_row(ui, t);
+    menu.attach(&row, &t.uri);
     if let Some(target) = artist {
         actions.push(Action::OpenArtist(target));
     } else if row.clicked() {
@@ -474,7 +481,7 @@ fn result_row(ui: &mut egui::Ui, t: &TrackHit, play: Action, actions: &mut Vec<A
     }
 }
 
-fn best_tracks(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mut Vec<Action>) {
+fn best_tracks(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: &mut Vec<Action>, menu: &mut crate::TrackMenu) {
     match &st.best {
         Best::Artist { top, .. } => {
             section_title(ui, &t!("search.popular"), None, actions);
@@ -490,7 +497,7 @@ fn best_tracks(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: 
                 }
                 Some(Ok(tracks)) => {
                     for (i, t) in tracks.iter().enumerate() {
-                        result_row(ui, t, Action::PlayTop(i), actions);
+                        result_row(ui, t, Action::PlayTop(i), actions, menu);
                     }
                 }
             }
@@ -498,7 +505,7 @@ fn best_tracks(ui: &mut egui::Ui, st: &SearchState, page: &SearchPage, actions: 
         _ if !page.tracks.items.is_empty() => {
             section_title(ui, &t!("search.songs"), Some(Chip::Tracks), actions);
             for (i, t) in page.tracks.items.iter().take(SUMMARY_TRACKS).enumerate() {
-                result_row(ui, t, Action::PlayResult(i), actions);
+                result_row(ui, t, Action::PlayResult(i), actions, menu);
             }
         }
         _ => {}

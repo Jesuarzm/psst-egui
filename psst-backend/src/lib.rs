@@ -14,12 +14,15 @@ pub mod login;
 pub mod lyrics;
 pub mod mpris;
 pub mod playback;
+pub mod playlist_order;
 pub mod resume;
 pub mod romanize;
 pub mod search;
 pub mod settings;
+pub mod shuffle_history;
 pub mod sysvolume;
 pub mod translate;
+pub mod updates;
 pub mod words;
 
 #[cfg(test)]

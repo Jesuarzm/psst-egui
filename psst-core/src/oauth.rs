@@ -215,6 +215,14 @@ pub struct WebApiToken {
     pub refresh_token: Option<String>,
     /// Unix timestamp (seconds) when the token expires.
     pub expires_at: u64,
+    /// Scopes Spotify granted, space separated. `None` for tokens stored before this was kept.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// The scopes of a token response, space separated, if Spotify sent them.
+fn granted_scopes(scopes: Option<&Vec<Scope>>) -> Option<String> {
+    scopes.map(|s| s.iter().map(|scope| scope.as_str()).collect::<Vec<_>>().join(" "))
 }
 
 impl WebApiToken {
@@ -292,6 +300,7 @@ pub fn exchange_webapi_code_for_token(
             .refresh_token()
             .map(|t| t.secret().to_string()),
         expires_at: now + expires_in,
+        scope: granted_scopes(token_response.scopes()),
     })
 }
 
@@ -332,5 +341,6 @@ pub fn refresh_webapi_token(
         access_token: token_response.access_token().secret().to_string(),
         refresh_token: Some(new_refresh_token),
         expires_at: now + expires_in,
+        scope: granted_scopes(token_response.scopes()),
     })
 }

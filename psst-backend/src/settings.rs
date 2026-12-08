@@ -28,6 +28,10 @@ pub struct Settings {
     pub ui_language: String,
     /// karaoke-style highlight of the word being sung in synced lyrics
     pub karaoke_words: bool,
+    /// sidebar order: "spotify", "recent" or "custom" (see `playlist_order::SortMode`)
+    pub playlist_sort: String,
+    /// sidebar shows only the covers
+    pub playlists_compact: bool,
 }
 
 pub const UI_LANGUAGES: [&str; 2] = ["en", "es"];
@@ -89,6 +93,8 @@ impl Default for Settings {
             animations: false,
             ui_language: "auto".to_string(),
             karaoke_words: true,
+            playlist_sort: "recent".to_string(),
+            playlists_compact: false,
         }
     }
 }

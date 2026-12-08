@@ -191,6 +191,10 @@ impl App {
 
     pub(crate) fn browse_view(&mut self, ui: &mut egui::Ui) -> bool {
         let mut actions = Vec::new();
+        let own = self.own_playlists();
+        // borrowed out of `self` while drawing (the header needs `&mut self`), put back below
+        let liked = std::mem::take(&mut self.liked);
+        let mut menu = crate::TrackMenu { own: &own, liked: &liked, out: Vec::new() };
         if ui.button(t!("browse.back")).on_hover_text("Alt+←").clicked() {
             actions.push(Action::Back);
         }
@@ -206,19 +210,24 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt(("artist_view", a.id))
                     .auto_shrink(false)
-                    .show(ui, |ui| artist_view(ui, a, &mut actions));
+                    .show(ui, |ui| artist_view(ui, a, &mut actions, &mut menu));
                 false
             }
             Some(Screen::Album(a)) => {
                 egui::ScrollArea::vertical()
                     .id_salt(("album_view", a.id))
                     .auto_shrink(false)
-                    .show(ui, |ui| album_view(ui, a, &mut actions));
+                    .show(ui, |ui| album_view(ui, a, &mut actions, &mut menu));
                 false
             }
             None => false,
         };
 
+        let picked = menu.out;
+        self.liked = liked;
+        for action in picked {
+            self.apply_row_action(action);
+        }
         for action in actions {
             match action {
                 Action::Back => self.go_back(),
@@ -250,7 +259,7 @@ impl App {
     }
 }
 
-fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
+fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>, menu: &mut crate::TrackMenu) {
     let top = match &a.top {
         Some(Ok(tracks)) if !tracks.is_empty() => Some(tracks),
         _ => None,
@@ -280,7 +289,7 @@ fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
         }
         Some(Ok(tracks)) => {
             for (i, t) in tracks.iter().enumerate() {
-                track_row(ui, t, tracks, i, actions);
+                track_row(ui, t, tracks, i, actions, menu);
             }
         }
     }
@@ -307,7 +316,7 @@ fn artist_view(ui: &mut egui::Ui, a: &ArtistScreen, actions: &mut Vec<Action>) {
     }
 }
 
-fn album_view(ui: &mut egui::Ui, a: &AlbumScreen, actions: &mut Vec<Action>) {
+fn album_view(ui: &mut egui::Ui, a: &AlbumScreen, actions: &mut Vec<Action>, menu: &mut crate::TrackMenu) {
     let album = &a.album;
     let tracks = match &a.tracks {
         Some(Ok(tracks)) if !tracks.is_empty() => Some(tracks),
@@ -349,14 +358,15 @@ fn album_view(ui: &mut egui::Ui, a: &AlbumScreen, actions: &mut Vec<Action>) {
         }
         Some(Ok(tracks)) => {
             for (i, t) in tracks.iter().enumerate() {
-                track_row(ui, t, tracks, i, actions);
+                track_row(ui, t, tracks, i, actions, menu);
             }
         }
     }
 }
 
-fn track_row(ui: &mut egui::Ui, t: &TrackHit, all: &[TrackHit], i: usize, actions: &mut Vec<Action>) {
+fn track_row(ui: &mut egui::Ui, t: &TrackHit, all: &[TrackHit], i: usize, actions: &mut Vec<Action>, menu: &mut crate::TrackMenu) {
     let (row, artist) = song_row(ui, t);
+    menu.attach(&row, &t.uri);
     if let Some(target) = artist {
         actions.push(Action::Artist(target));
     } else if row.clicked() {

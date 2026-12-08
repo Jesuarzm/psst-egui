@@ -1,6 +1,7 @@
 pub mod file;
 pub mod item;
 pub mod queue;
+pub mod shuffle;
 mod storage;
 mod worker;
 
@@ -120,6 +121,7 @@ impl Player {
             PlayerCommand::Seek { position } => self.seek(position),
             PlayerCommand::Configure { config } => self.configure(config),
             PlayerCommand::SetQueueBehavior { behavior } => self.queue.set_behaviour(behavior),
+            PlayerCommand::SetShuffleHints { hints, free_start } => self.queue.set_shuffle_hints(hints, free_start),
             PlayerCommand::AddToQueue { item } => self.queue.add(item),
             PlayerCommand::SetVolume { volume } => self.set_volume(volume),
         }
@@ -416,6 +418,12 @@ impl Player {
 }
 
 pub enum PlayerCommand {
+    /// For the next `LoadQueue` with as many items: shuffle with memory (see `shuffle`).
+    /// `free_start`: in Random, ignore the given position and start with an unheard track.
+    SetShuffleHints {
+        hints: Vec<shuffle::ShuffleHint>,
+        free_start: bool,
+    },
     LoadQueue {
         items: Vec<PlaybackItem>,
         position: usize,

@@ -30,6 +30,8 @@ pub const WEBAPI_SCOPES: &[&str] = &[
     "user-follow-read",
     "user-follow-modify",
     "user-top-read",
+    // custom playlist covers
+    "ugc-image-upload",
     "user-read-currently-playing",
     "user-read-recently-played",
 ];

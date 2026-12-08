@@ -17,15 +17,19 @@ It is a fork of [jpochyla/psst](https://github.com/jpochyla/psst). The audio eng
 ## Features
 
 - **Library**: your playlists and Liked Songs, with sortable columns, a local filter, all artists per track and the real name of each playlist's owner.
+- **Playlist sidebar**: Liked Songs pinned on top with its own cover, drawn in the theme's accent color. The ⇅ menu orders the rest by Spotify's library order, most recently played (the default) or a custom order: hold a playlist with the left button until it lifts, then drag it (`Esc` cancels). The order is kept locally, since Spotify doesn't allow reordering the library. A compact mode (« button or `Ctrl+B`) shows only covers, with the name in a tooltip.
 - **Global search**: press Enter in the search box to search Spotify. Results are split into chips (All, Songs, Artists, Albums, Playlists) with a best-result card and "See all" paging. Artist and album pages open in place, artist names are links everywhere, and Back (`Alt+←`) returns to where you were.
-- **Likes and playlists**: heart any track, add it to one of your own playlists (`+` in the player bar or right-click).
+- **Likes and playlists**: heart any track and add it to one of your own playlists, from the `+` in the player bar or by right-clicking a track anywhere: playlists, Liked Songs, search results, artist and album pages. Create playlists with `+` in the sidebar header; right-click one of yours to edit its name, description and cover (a local JPEG or PNG, resized to Spotify's limits) or delete it, and right-click a track in it to remove it. Needs the Web API (see [your own Client ID](#web-api-your-own-client-id)); Spotify makes playlists created by apps in development mode public.
+- **Shuffle with memory**: per playlist, tracks you heard (30 s or more) go to the end of the next shuffle, oldest first, so the whole playlist plays before anything repeats; then a new cycle starts. Tracks by the same artist are kept apart where possible. A double-clicked track still plays first.
 - **Now Playing panel**: large cover, track info and the upcoming queue; click a queued track to jump to it.
+- **Narrow windows** (common with tiling compositors such as Hyprland): the sidebar turns compact on its own, and when Now Playing doesn't fit as a side panel it opens over the main view instead of disappearing (`Esc` or a click outside closes it). In the lyrics view, a ♫ Playlists button opens the sidebar over the lyrics.
 - **Lyrics**: karaoke-style, synced view (🎤 in the player bar), with plain lyrics shown when no timing is available. When Spotify has none, they come from [LRCLIB](https://lrclib.net); the source is shown under the title. The word being sung is highlighted karaoke-style: a smooth sweep in Animated mode, whole words in Fast mode. Word timing comes from the source when it has it (enhanced LRC, Spotify syllable sync) and is estimated from the line timing otherwise; it can be turned off in Settings → Lyrics and translation. Lyrics load in the background, retry on network errors and are cached on disk.
 - **Translation** to 10 languages via DeepL or LibreTranslate, with optional fallback to the other provider when the quota runs out. On-demand by default (only already-saved translations show up automatically, so no quota is spent while browsing), translations are cached per line, and lyrics already in the target language are left as they are. Plus **pronunciation** in Latin letters: romaji for Japanese, pinyin for Chinese.
 - **Fast / Animated mode**: *Fast* keeps repaints to a minimum; *Animated* adds smooth lyric scrolling, panel and notification fades and a cover crossfade.
 - **Desktop integration**: MPRIS with all artists and the album (media keys, `playerctl`, shell widgets), app volume kept in sync with PipeWire/PulseAudio (change it from pavucontrol or your shell and the slider follows), and a fixed window class (`psst-egui`) for window rules.
 - **English and Spanish UI**: follows the system locale (`LC_ALL` / `LC_MESSAGES` / `LANG`) or can be set in Settings → Interface; switching applies instantly.
 - **Remembers your session**: last playlist/track/position (resumes paused), volume, window size and position, UI scale and panel state.
+- **Settings → About**: version and build commit, links to the repository, releases and issue tracker, a button that copies version, commit, session (Wayland/X11) and UI scale for bug reports, and a **Check for updates** button. The app only contacts GitHub when you press it.
 - **Fast start**: the window opens instantly and connects in the background. The playlist sidebar is cached on disk and shows up right away, then refreshes in the background, fetching only the playlists that changed. First-run login and settings live inside the app.
 - **Housekeeping**: the audio cache is capped at 2 GB (oldest tracks are dropped at startup); playlist covers are cached and pruned automatically.
 - **Theming**: three color sources, picked in Settings and reloaded live when the files change:
@@ -47,6 +51,7 @@ It is a fork of [jpochyla/psst](https://github.com/jpochyla/psst). The audio eng
 | `Ctrl+1` … `Ctrl+5` | Switch search chip |
 | `Alt+←` | Back (from an artist, album or playlist page) |
 | `Ctrl+R` | Toggle the Now Playing panel |
+| `Ctrl+B` | Compact / expanded playlist sidebar |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | UI scale up / down / reset |
 
 ## Install
@@ -79,11 +84,31 @@ You need a recent stable Rust toolchain, `pkg-config`, and development headers f
 2. Optional, in **Settings (⚙)**:
    - **Interface**: language, UI scale, color source (see *Theming*) and Fast / Animated mode.
    - **Translation**: paste a free DeepL [API key](https://www.deepl.com/pro-api) and/or the URL of a [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) instance, pick the provider and whether every song is translated automatically.
-   - **Search**: create an app on the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add the Redirect URI shown in the settings window (`http://127.0.0.1:8888/login`), paste its Client ID and press *Connect*. Without it, the search box only filters the current playlist. Apps in *development mode* get a reduced Web API (smaller pages, no artist top tracks); the client works around it.
+   - **Search**: connect the Spotify Web API with your own Client ID (see below). It enables global search and creating, editing and deleting playlists. Without it, the search box only filters the current playlist.
 
-Credentials and keys are stored **in plain text** in `~/.config/Psst/config.json` (shared with `psst-gui`); other state (settings, resume point, track and playlist caches, audio cache) lives in `~/.cache/psst-tui/`, and the library session in `~/.cache/spotify-client/`.
+### Web API: your own Client ID
 
-> The UI is currently in Spanish.
+Search and playlist editing go through the Spotify Web API, which needs a Spotify app. psst-egui doesn't ship one: **each user creates their own app and pastes its Client ID** in Settings. Spotify limits apps in development mode to 5 users, so sharing one Client ID between people doesn't scale; with your own app you are its only user.
+
+1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and log in with your Spotify account. Apps in development mode require the app owner to have **Spotify Premium**.
+2. Press **Create app** and fill in:
+   - **App name** and **App description**: anything, e.g. `psst-egui`.
+   - **Redirect URI**: `http://127.0.0.1:8888/login` exactly, then press **Add**. It is also shown, with a copy button, in Settings → Search.
+   - **Which API/SDKs are you planning to use?**: tick **Web API**.
+   - Accept the terms and press **Save**.
+3. In the new app, open **Settings** and copy the **Client ID**. The Client Secret isn't needed (the login uses PKCE).
+4. In psst-egui, open **Settings (⚙) → Search**, paste the Client ID and press **Connect**. Your browser asks you to allow the app; it requests these scopes:
+   - `user-library-read`, `user-library-modify`: Liked Songs and removing playlists from your library
+   - `playlist-read-private`, `playlist-read-collaborative`, `playlist-modify-public`, `playlist-modify-private`: reading, creating and editing your playlists
+   - `ugc-image-upload`: custom playlist covers
+   - `user-read-email`, `user-read-private`, `user-follow-read`, `user-follow-modify`, `user-top-read`, `user-read-playback-state`, `user-modify-playback-state`, `user-read-currently-playing`, `user-read-recently-played`, `streaming`: profile, search and playback information
+
+   Scopes aren't configured in the dashboard: the app asks for them when you connect.
+5. After updating from a version that didn't ask for `ugc-image-upload`, Settings shows a notice: press **Connect** again to grant it.
+
+To let someone else use *your* app instead, add their name and Spotify e-mail under **User Management** in the dashboard (5 users at most). In development mode the Web API is reduced (smaller search pages, no artist top tracks, only your own playlists can be edited); the client works around it.
+
+Credentials and keys are stored **in plain text** in `~/.config/Psst/config.json` (shared with `psst-gui`); other state (settings, resume point, track and playlist caches, playlist order, shuffle history, audio cache) lives in `~/.cache/psst-tui/`, and the library session in `~/.cache/spotify-client/`.
 
 ## How it compares
 

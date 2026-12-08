@@ -9,6 +9,12 @@ backend:
   spotify_status_reason: "Spotify returned %{code} %{reason}: %{body}"
   spotify_retry_after: "Spotify asked to wait %{secs} s (too many requests)"
   spotify_still_429: "Spotify keeps returning 429 (too many requests)"
+  webapi_401: "Spotify rejected the Web API login (401). Reconnect it in Settings (⚙)."
+  webapi_403: "Spotify doesn't allow this (403). Only your own playlists can be edited, and apps in development mode only work for their registered users."
+  webapi_403_scope: "The Web API login is missing a permission (403). Reconnect it in Settings (⚙) to grant playlist editing."
+  webapi_429: "Too many requests to Spotify (429). Try again in a moment."
+  cover_unreadable: "the image can't be read (use a JPEG or PNG)"
+  cover_too_big: "the image can't be made small enough for Spotify (256 KB)"
   invalid_playlist_uri: "invalid playlist URI"
   invalid_track_uri: "invalid track URI"
   login_code_rejected: "Spotify rejected the login code"
@@ -43,7 +49,7 @@ duration:
   minutes: "%{m} min"
 
 liked:
-  playlist_name: "♥ Liked Songs"
+  playlist_name: "Liked Songs"
   menu_add: "♥ Add to Liked Songs"
   menu_remove: "♥ Remove from Liked Songs"
   add: "Add to Liked Songs"
@@ -53,10 +59,13 @@ liked:
   update_failed: "Couldn't update Liked Songs: %{error}"
 
 menu:
+  remove_from_playlist: "Remove from this playlist"
   add_to_playlist: "Add to playlist"
   no_own_playlists: "(you don't have playlists of your own)"
 
 toast:
+  removed_from: "Removed from %{name}"
+  remove_failed: "Couldn't remove from %{name}: %{error}"
   added_to: "Added to %{name}"
   add_failed: "Couldn't add to %{name}: %{error}"
   no_webapi_token: "no Web API token (run a search once to set it up)"
@@ -71,6 +80,7 @@ header:
 lyrics:
   title: "Lyrics"
   toggle_tooltip: "Lyrics"
+  playlists_tooltip: "Show the playlists without leaving the lyrics"
   nothing_playing: "nothing playing yet"
   loading: "loading lyrics…"
   retrying: "couldn't load the lyrics, retrying…"
@@ -96,17 +106,57 @@ now_playing:
   up_next: "Up next"
   queue_empty: "No more songs in the queue."
   toggle_tooltip: "Now Playing panel (Ctrl+R)"
-  toggle_no_space: "Now Playing panel (Ctrl+R) — not enough room: make the window bigger"
 
 top:
   search_hint: "Filter the current playlist, or press Enter to search Spotify"
   settings: "Settings"
   play_mode: "in order / shuffle / repeat"
 
+playlist_edit:
+  new_tooltip: "New playlist"
+  create_title: "New playlist"
+  edit_title: "Edit playlist"
+  delete_title: "Delete playlist"
+  remove_title: "Remove from library"
+  name: "Name"
+  description: "Description"
+  cover: "Cover"
+  choose_image: "Choose image…"
+  images: "Images"
+  drop_hint: "or drop a JPEG or PNG here"
+  preparing: "Preparing the image…"
+  loading: "Loading the current details…"
+  create: "Create"
+  save: "Save"
+  cancel: "Cancel"
+  delete: "Delete"
+  remove: "Remove"
+  menu_edit: "Edit details…"
+  menu_delete: "Delete playlist…"
+  menu_remove: "Remove from library…"
+  delete_confirm: "Delete “%{name}”? It disappears from your library on all your devices."
+  remove_confirm: "Remove “%{name}” from your library? The playlist itself doesn't change."
+  not_connected: "Connect the Web API in Settings (⚙) to create and edit playlists."
+  reconnect: "Reconnect the Web API in Settings (⚙): changing covers needs a new permission."
+  created: "Playlist “%{name}” created"
+  saved: "Playlist updated"
+  deleted: "“%{name}” deleted"
+  removed: "“%{name}” removed from your library"
+
 sidebar:
   playlists: "Playlists"
   song_count: "%{count} songs"
   untitled_playlist: "Untitled playlist"
+  sort_spotify: "Spotify"
+  sort_recent: "Recent"
+  sort_custom: "Custom"
+  sort_by: "Order: %{mode}"
+  custom_hint: "Hold a playlist, then drag it"
+  reset_order: "Reset order"
+  switched_to_custom: "Playlist order set to Custom"
+  compact: "Show covers only (Ctrl+B)"
+  expand: "Show names (Ctrl+B)"
+  auto_compact: "The window is too narrow to show the names"
 
 tracks:
   heading: "Tracks"
@@ -127,6 +177,7 @@ login:
   copy_address: "Copy address"
 
 settings:
+  search_reconnect: "Reconnect to grant the new permissions for editing playlists and covers."
   title: "Settings"
   back: "← Back"
   interface: "Interface"
@@ -226,3 +277,21 @@ theme:
   keeping_last: "keeping the last theme read"
   using_default: "using the default theme"
   unavailable: "%{source} unavailable (%{reason}); %{fallback}."
+
+about:
+  title: "About"
+  commit: "Commit %{commit}"
+  repository: "Source code on GitHub"
+  releases: "Releases and changelog"
+  report_issue: "Report an issue"
+  license: "MIT License."
+  based_on: "Based on"
+  copy_info: "Copy version info"
+  copied: "Version info copied to the clipboard."
+  copy_info_tooltip: "Version, commit, session (Wayland/X11) and UI scale, to paste into a bug report"
+  check_updates: "Check for updates"
+  checking: "Checking GitHub…"
+  up_to_date: "You have the latest version (%{version})."
+  newer: "Version %{version} is available."
+  download: "Download it from GitHub"
+  check_failed: "Couldn't check for updates: %{error}"

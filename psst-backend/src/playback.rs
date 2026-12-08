@@ -113,6 +113,17 @@ pub struct Playback {
     notifier: Arc<Mutex<Option<crate::sysvolume::Notifier>>>,
     changed: Arc<tokio::sync::Notify>,
     track_tx: Arc<tokio::sync::watch::Sender<Option<String>>>,
+    /// the playlist whose shuffle history records the tracks heard in the current queue
+    history_playlist: Arc<Mutex<Option<String>>>,
+}
+
+/// Where a queue comes from, for the shuffle with memory.
+#[derive(Clone, Copy, Default)]
+pub struct QueueSource<'a> {
+    /// the playlist (or `collection`) the tracks belong to; `None` = no history
+    pub playlist: Option<&'a str>,
+    /// no track picked by hand: in Random, start with a track not heard this cycle
+    pub free_start: bool,
 }
 
 const UPCOMING_LIMIT: usize = 50;
@@ -147,11 +158,16 @@ impl Playback {
         let changed_writer = changed.clone();
         let track_tx = Arc::new(tokio::sync::watch::channel(None).0);
         let track_writer = track_tx.clone();
+        let history_playlist: Arc<Mutex<Option<String>>> = Arc::default();
+        let history_reader = history_playlist.clone();
 
         let _ = thread::Builder::new().name("player-events".into()).spawn(move || {
             let _output = output;
             let mut player = player;
+            // the track already recorded in the shuffle history, until the next one starts
+            let mut recorded: Option<ItemId> = None;
             for event in player.receiver() {
+                record_heard(&event, &mut recorded, &queue_meta_reader, &history_reader);
                 // las Position mientras suena no avisan (la UI ya repinta sola); el resto sí.
                 let is_position = matches!(event, PlayerEvent::Position { .. });
                 update_status(&status_writer, &queue_meta_reader, &event);
@@ -185,6 +201,7 @@ impl Playback {
             notifier,
             changed,
             track_tx,
+            history_playlist,
         }
     }
 
@@ -207,34 +224,35 @@ impl Playback {
         self.changed.notify_one();
     }
 
-    pub fn play_playlist(&self, tracks: &[QueueTrack]) -> usize {
-        let start = self.pick_start_index(tracks.len());
-        self.load_queue(tracks, start);
-        start
-    }
-
-    pub fn pick_start_index(&self, len: usize) -> usize {
-        let random = self.status.lock().unwrap().queue_behavior == QueueBehavior::Random;
-        if random && len > 0 {
-            rand::random_range(0..len)
-        } else {
-            0
-        }
-    }
-
+    /// A queue not tied to a playlist (search, artist, album): shuffles only spread artists.
     pub fn load_queue(&self, tracks: &[QueueTrack], position: usize) {
+        self.load_queue_from(tracks, position, QueueSource::default());
+    }
+
+    pub fn load_queue_from(&self, tracks: &[QueueTrack], position: usize, source: QueueSource) {
         let mut items = Vec::with_capacity(tracks.len());
+        let mut playable = Vec::with_capacity(tracks.len());
         let mut meta_by_id = HashMap::with_capacity(tracks.len());
         for track in tracks {
             if let Some(item) = to_item(&track.uri) {
                 meta_by_id.insert(item.item_id, track.clone());
                 items.push(item);
+                playable.push(track.clone());
             }
         }
         if items.is_empty() {
             return;
         }
         *self.queue_meta.lock().unwrap() = meta_by_id;
+        *self.history_playlist.lock().unwrap() = source.playlist.map(str::to_string);
+        let hints = match source.playlist {
+            Some(playlist) => crate::shuffle_history::hints_for(playlist, &playable),
+            None => crate::shuffle_history::artist_hints(&playable),
+        };
+        let _ = self.sender.send(PlayerEvent::Command(PlayerCommand::SetShuffleHints {
+            hints,
+            free_start: source.free_start,
+        }));
         let position = position.min(items.len() - 1);
         let _ = self.sender.send(PlayerEvent::Command(PlayerCommand::LoadQueue {
             items,
@@ -353,6 +371,28 @@ fn to_item(track_uri: &str) -> Option<PlaybackItem> {
         item_id,
         norm_level: psst_core::audio::normalize::NormalizationLevel::Track,
     })
+}
+
+/// Records the current track in the shuffle history once it has played long enough.
+fn record_heard(
+    event: &PlayerEvent,
+    recorded: &mut Option<ItemId>,
+    queue_meta: &Arc<Mutex<HashMap<ItemId, QueueTrack>>>,
+    history_playlist: &Arc<Mutex<Option<String>>>,
+) {
+    match event {
+        PlayerEvent::Playing { .. } => *recorded = None,
+        PlayerEvent::Position { path, position } => {
+            if *recorded == Some(path.item_id) || *position < crate::shuffle_history::heard_threshold(path.duration) {
+                return;
+            }
+            *recorded = Some(path.item_id);
+            let Some(playlist) = history_playlist.lock().unwrap().clone() else { return };
+            let Some(uri) = queue_meta.lock().unwrap().get(&path.item_id).map(|m| m.uri.clone()) else { return };
+            crate::shuffle_history::record(&playlist, &uri);
+        }
+        _ => {}
+    }
 }
 
 fn update_status(
