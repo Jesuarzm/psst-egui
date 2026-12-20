@@ -23,6 +23,9 @@ opt-level = 2
 # vergen-gitcl = "1.0" resuelve a una version con un bug real de dependencias
 # encontradas -> no compila). Parche: copia local en psst-backend/vendor con
 # vergen-gitcl bajado a "9.1.0" (la version sincronizada real).
+# The copy also measures token expiry with the wall clock, because `Instant` stops while the
+# computer is suspended (src/token.rs, login5.rs, spclient.rs), and limits the time of the
+# HTTP requests (src/http_client.rs).
 [patch.crates-io]
 librespot-core = { path = "psst-backend/vendor/librespot-core" }
 vergen-gitcl = { path = "psst-backend/vendor/vergen-gitcl" }

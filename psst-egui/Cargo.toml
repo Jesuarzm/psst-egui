@@ -1,6 +1,6 @@
 [package]
 name = "psst-egui"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 
 [dependencies]
@@ -13,6 +13,7 @@ psst-core = { path = "../psst-core" }
 librespot-core = "=0.7.1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 env_logger = "0.11"
+log = "0.4"
 
 eframe = "0.29"
 egui_extras = { version = "0.29", features = ["all_loaders"] }

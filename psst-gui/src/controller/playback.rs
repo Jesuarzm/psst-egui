@@ -112,7 +112,7 @@ impl PlaybackController {
     }
 
     fn service_events(mut player: Player, event_sink: ExtEventSink, widget_id: WidgetId) {
-        for event in player.receiver() {
+        while let Some(event) = player.next_event() {
             // Forward events that affect the UI state to the UI thread.
             match &event {
                 PlayerEvent::Loading { item } => {

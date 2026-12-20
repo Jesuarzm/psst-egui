@@ -23,8 +23,8 @@ It is a fork of [jpochyla/psst](https://github.com/jpochyla/psst). The audio eng
 - **Shuffle with memory**: per playlist, tracks you heard (30 s or more) go to the end of the next shuffle, oldest first, so the whole playlist plays before anything repeats; then a new cycle starts. Tracks by the same artist are kept apart where possible. A double-clicked track still plays first.
 - **Now Playing panel**: large cover, track info and the upcoming queue; click a queued track to jump to it.
 - **Narrow windows** (common with tiling compositors such as Hyprland): the sidebar turns compact on its own, and when Now Playing doesn't fit as a side panel it opens over the main view instead of disappearing (`Esc` or a click outside closes it). In the lyrics view, a ♫ Playlists button opens the sidebar over the lyrics.
-- **Lyrics**: karaoke-style, synced view (🎤 in the player bar), with plain lyrics shown when no timing is available. When Spotify has none, they come from [LRCLIB](https://lrclib.net); the source is shown under the title. The word being sung is highlighted karaoke-style: a smooth sweep in Animated mode, whole words in Fast mode. Word timing comes from the source when it has it (enhanced LRC, Spotify syllable sync) and is estimated from the line timing otherwise; it can be turned off in Settings → Lyrics and translation. Lyrics load in the background, retry on network errors and are cached on disk.
-- **Translation** to 10 languages via DeepL or LibreTranslate, with optional fallback to the other provider when the quota runs out. On-demand by default (only already-saved translations show up automatically, so no quota is spent while browsing), translations are cached per line, and lyrics already in the target language are left as they are. Plus **pronunciation** in Latin letters: romaji for Japanese, pinyin for Chinese.
+- **Lyrics**: karaoke-style, synced view (🎤 in the player bar), with plain lyrics shown when no timing is available. They come from Spotify and six other sources (see [Lyrics sources](#lyrics-sources)), asked in parallel; the source is shown under the title, and "Try another source" replaces lyrics that don't fit. The word being sung is highlighted karaoke-style: a smooth sweep in Animated mode, whole words in Fast mode. Word timing comes from the source when it has it and is estimated from the line timing otherwise; it can be turned off in Settings → Lyrics and translation. Lyrics load in the background, retry on network errors and are cached on disk.
+- **Translation** to 10 languages: the one sent by the lyrics source when it has it in your language (free), otherwise via DeepL or LibreTranslate, with optional fallback to the other provider when the quota runs out. On-demand by default (only free translations, from the source or already saved, show up automatically, so no quota is spent while browsing), translations are cached per line, and lyrics already in the target language are left as they are. Plus **pronunciation** in Latin letters: romaji for Japanese, pinyin for Chinese, and what the lyrics source sends for these and other scripts. The lyrics view says where the translation and the pronunciation come from.
 - **Fast / Animated mode**: *Fast* keeps repaints to a minimum; *Animated* adds smooth lyric scrolling, panel and notification fades and a cover crossfade.
 - **Desktop integration**: MPRIS with all artists and the album (media keys, `playerctl`, shell widgets), app volume kept in sync with PipeWire/PulseAudio (change it from pavucontrol or your shell and the slider follows), and a fixed window class (`psst-egui`) for window rules.
 - **English and Spanish UI**: follows the system locale (`LC_ALL` / `LC_MESSAGES` / `LANG`) or can be set in Settings → Interface; switching applies instantly.
@@ -83,8 +83,30 @@ You need a recent stable Rust toolchain, `pkg-config`, and development headers f
 1. Launch `psst-egui` and press **Log in with Spotify**. Your browser opens to authorize the app; a second authorization follows for the library session. Copy-paste links are shown if the browser doesn't open.
 2. Optional, in **Settings (⚙)**:
    - **Interface**: language, UI scale, color source (see *Theming*) and Fast / Animated mode.
-   - **Translation**: paste a free DeepL [API key](https://www.deepl.com/pro-api) and/or the URL of a [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) instance, pick the provider and whether every song is translated automatically.
+   - **Lyrics and translation**: choose and order the [lyrics sources](#lyrics-sources). For translation, paste a free DeepL [API key](https://www.deepl.com/pro-api) and/or the URL of a [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) instance, pick the provider and whether every song is translated automatically.
    - **Search**: connect the Spotify Web API with your own Client ID (see below). It enables global search and creating, editing and deleting playlists. Without it, the search box only filters the current playlist.
+
+### Lyrics sources
+
+In the default order, all on:
+
+| Source | What it has |
+| --- | --- |
+| Spotify | Spotify's own lyrics, usually timed by line |
+| [LyricsPlus](https://github.com/ibratabian17/LyricsPlus) | Gathers several services, mostly timed by word |
+| [Better Lyrics](https://betterlyrics.org) | Mostly timed by word, sometimes with romanization |
+| [LRCLIB](https://lrclib.net) | Large community library, timed by line |
+| KuGou | Strong on Asian music, timed by word, with romanization and Chinese translation |
+| YouTube Music | Timed by line, or plain |
+| [Unison](https://unison.betterlyrics.org) | Community lyrics, some with translation; the contributor is credited |
+
+<p align="center">
+  <img src="docs/settings.png" width="80%" alt="Settings: lyrics sources with a switch each, the LyricsPlus instance and translation">
+</p>
+
+**Settings → Lyrics and translation** has a switch for each one; hold a source and drag it to change its priority. LyricsPlus runs on volunteer servers: if the public instance is down, enter the address of another one there.
+
+Privacy: the sources that are on, other than Spotify, receive the title, artist, album, length and ISRC code of a song when its lyrics are looked for, and nothing about your account. Lyrics are only looked for while the lyrics view is open, and saved ones are not asked for again, except once in a while to find a version timed by word.
 
 ### Web API: your own Client ID
 
@@ -108,7 +130,7 @@ Search and playlist editing go through the Spotify Web API, which needs a Spotif
 
 To let someone else use *your* app instead, add their name and Spotify e-mail under **User Management** in the dashboard (5 users at most). In development mode the Web API is reduced (smaller search pages, no artist top tracks, only your own playlists can be edited); the client works around it.
 
-Credentials and keys are stored **in plain text** in `~/.config/Psst/config.json` (shared with `psst-gui`); other state (settings, resume point, track and playlist caches, playlist order, shuffle history, audio cache) lives in `~/.cache/psst-tui/`, and the library session in `~/.cache/spotify-client/`.
+Credentials and keys are stored **in plain text** in `~/.config/Psst/config.json` (shared with `psst-gui`); other state (settings, resume point, track and playlist caches, playlist order, shuffle history, audio cache, log) lives in `~/.cache/psst-tui/`, and the library session in `~/.cache/spotify-client/`.
 
 ## How it compares
 
@@ -151,9 +173,11 @@ To add a language:
 ## Troubleshooting
 
 - `PSST_DEBUG_REPAINT=1 psst-egui` prints to stderr why each frame was drawn — useful if the app uses CPU while idle.
+- `PSST_NO_RESUME=1 psst-egui` starts without restoring the queue or opening a playlist — for test runs that shouldn't request a whole playlist from Spotify.
 - `PSST_DEBUG_FPS=1 psst-egui` prints once a second the frame rate, the longest gap between two frames and the time spent building each frame — transitions in Animated mode should run at the display rate.
 - Every thread is named, so `pidstat -t -p $(pgrep -x psst-egui)` shows which part is busy.
 - Playlist loading reports failures on stderr (`playlists: …`).
+- **Something stopped working**: the log is in `~/.cache/psst-tui/psst.log` (and `psst.log.1`, the previous one). It has connection, player and audio events, without titles, lyrics or account data, so it can be attached to a bug report.
 
 ## Known limitations
 

@@ -1,7 +1,7 @@
 use std::{
     io::Read,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use librespot_protocol::storage_resolve::StorageResolveResponse;
@@ -62,6 +62,17 @@ impl Cdn {
     }
 
     pub fn resolve_audio_file_url(&self, id: FileId) -> Result<CdnUrl, Error> {
+        match self.request_audio_file_url(id) {
+            Err(err) if err.http_status() == Some(401) => {
+                log::warn!("the access token was rejected, requesting a new one");
+                self.login5.invalidate();
+                self.request_audio_file_url(id)
+            }
+            result => result,
+        }
+    }
+
+    fn request_audio_file_url(&self, id: FileId) -> Result<CdnUrl, Error> {
         let spclient_base = self.get_spclient_base()?;
         // The spclient endpoint returns protobuf natively and does not require
         // the query parameters that the old api.spotify.com/v1/storage-resolve
@@ -110,7 +121,7 @@ impl Cdn {
             .get(uri)
             .header("Range", &range_header(offset, length))
             .call()?;
-        let total_length = parse_total_content_length(&response);
+        let total_length = parse_total_content_length(&response).ok_or(Error::UnexpectedResponse)?;
         let data_reader = response.into_body().into_reader();
         Ok((total_length, data_reader))
     }
@@ -119,7 +130,8 @@ impl Cdn {
 #[derive(Clone)]
 pub struct CdnUrl {
     pub url: String,
-    pub expires: Instant,
+    /// Wall clock: an `Instant` does not advance while the computer is suspended.
+    pub expires: SystemTime,
 }
 
 impl CdnUrl {
@@ -130,16 +142,21 @@ impl CdnUrl {
     const EXPIRATION_TIME_THRESHOLD: Duration = Duration::from_secs(5);
 
     fn new(url: String) -> Self {
-        let expires_in = parse_expiration(&url).unwrap_or_else(|| {
-            log::warn!("failed to parse expiration time from URL {:?}", url);
-            Self::DEFAULT_EXPIRATION
-        });
-        let expires = Instant::now() + expires_in;
+        let now = SystemTime::now();
+        let expires = parse_expiration(&url)
+            .filter(|expires| *expires > now)
+            .unwrap_or_else(|| {
+                // the URL is signed: keep it out of the log
+                log::warn!("failed to parse the expiration time of an audio file URL");
+                now + Self::DEFAULT_EXPIRATION
+            });
         Self { url, expires }
     }
 
     pub fn is_expired(&self) -> bool {
-        self.expires.saturating_duration_since(Instant::now()) < Self::EXPIRATION_TIME_THRESHOLD
+        self.expires
+            .duration_since(SystemTime::now())
+            .map_or(true, |left| left < Self::EXPIRATION_TIME_THRESHOLD)
     }
 }
 
@@ -159,24 +176,24 @@ fn range_header(offfset: u64, length: u64) -> String {
 ///
 /// For example, returns 146515 for a response with header
 /// "Content-Range: bytes 0-1023/146515".
-fn parse_total_content_length(response: &ureq::http::response::Response<ureq::Body>) -> u64 {
+fn parse_total_content_length(
+    response: &ureq::http::response::Response<ureq::Body>,
+) -> Option<u64> {
     response
         .headers()
-        .get("Content-Range")
-        .expect("Content-Range header not found")
+        .get("Content-Range")?
         .to_str()
-        .expect("Failed to parse Content-Range Header")
+        .ok()?
         .split('/')
-        .next_back()
-        .expect("Failed to parse Content-Range Header")
+        .next_back()?
         .parse()
-        .expect("Failed to parse Content-Range Header")
+        .ok()
 }
 
-/// Parses an expiration of an audio file URL.
-fn parse_expiration(url: &str) -> Option<Duration> {
+/// Parses an expiration of an audio file URL: a Unix time in seconds.
+fn parse_expiration(url: &str) -> Option<SystemTime> {
     let token_exp = url.split("__token__=exp=").nth(1);
-    let expires_millis = if let Some(token_exp) = token_exp {
+    let expires = if let Some(token_exp) = token_exp {
         // Parse from the expiration token param
         token_exp.split('~').next()?
     } else if let Some(verify_exp) = url.split("verify=").nth(1) {
@@ -187,7 +204,23 @@ fn parse_expiration(url: &str) -> Option<Duration> {
         let first_param = url.split('?').nth(1)?;
         first_param.split('_').next()?
     };
-    let expires_millis = expires_millis.parse().ok()?;
-    let expires = Duration::from_millis(expires_millis);
-    Some(expires)
+    UNIX_EPOCH.checked_add(Duration::from_secs(expires.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_expiration_is_a_unix_time() {
+        let at = |secs| Some(UNIX_EPOCH + Duration::from_secs(secs));
+        assert_eq!(parse_expiration("https://a.test/f?__token__=exp=1700000000~hmac=x"), at(1_700_000_000));
+        assert_eq!(parse_expiration("https://a.test/f?verify=1700000000-abc"), at(1_700_000_000));
+        assert_eq!(parse_expiration("https://a.test/f?1700000000_abc"), at(1_700_000_000));
+        assert_eq!(parse_expiration("https://a.test/f"), None);
+
+        let in_an_hour = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        assert!(!CdnUrl::new(format!("https://a.test/f?verify={in_an_hour}-x")).is_expired());
+        assert!(CdnUrl { url: String::new(), expires: SystemTime::now() - Duration::from_secs(1) }.is_expired());
+    }
 }

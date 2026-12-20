@@ -17,7 +17,7 @@ use psst_core::{
     cache::Cache,
     cdn::Cdn,
     item_id::{ItemId, ItemIdType},
-    player::{item::PlaybackItem, queue::QueueBehavior, PlaybackConfig, Player, PlayerCommand, PlayerEvent},
+    player::{item::PlaybackItem, queue::QueueBehavior, PlaybackConfig, Player, PlayerCommand, PlayerEvent, Trouble},
     session::{SessionConfig, SessionService},
 };
 
@@ -32,6 +32,33 @@ pub struct QueueTrack {
     pub duration: Duration,
     pub cover: Option<FileId>,
     pub cover_large: Option<FileId>,
+}
+
+impl From<&crate::library::TrackRef> for QueueTrack {
+    fn from(t: &crate::library::TrackRef) -> Self {
+        Self {
+            uri: t.uri.clone(),
+            title: t.name.clone(),
+            artists: t.artists.clone(),
+            artist_uris: t.artist_uris.clone(),
+            duration: t.duration,
+            album: t.album.clone(),
+            year: t.year,
+            cover: t.cover,
+            cover_large: t.cover_large,
+        }
+    }
+}
+
+/// What to tell the user when the playback is interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// No network or no session; it goes on by itself when they are back.
+    Reconnecting,
+    /// Waiting for the audio device.
+    AudioOutput,
+    /// Several tracks in a row cannot be played.
+    Unplayable,
 }
 
 #[derive(Clone)]
@@ -53,6 +80,7 @@ pub struct Status {
     pub track_uri: Option<String>,
     pub queue_behavior: QueueBehavior,
     pub meta_rev: u64,
+    pub notice: Option<Notice>,
 }
 
 /// The player reports its position about once a second: too coarse for word-by-word
@@ -69,6 +97,18 @@ pub fn extrapolate(position: Duration, since_report: Option<Duration>, playing: 
 }
 
 impl Status {
+    fn show(&mut self, meta: &QueueTrack) {
+        self.title = Some(meta.title.clone());
+        self.artist = (!meta.artists.is_empty()).then(|| crate::library::join_artists(&meta.artists));
+        self.artists = meta.artists.clone();
+        self.artist_uris = meta.artist_uris.clone();
+        self.album = (!meta.album.is_empty()).then(|| meta.album.clone());
+        self.year = meta.year;
+        self.cover = meta.cover;
+        self.cover_large = meta.cover_large;
+        self.track_uri = Some(meta.uri.clone());
+    }
+
     fn set_position(&mut self, position: Duration) {
         self.position = position;
         self.position_at = Some(Instant::now());
@@ -100,6 +140,7 @@ impl Default for Status {
             track_uri: None,
             queue_behavior: QueueBehavior::Sequential,
             meta_rev: 0,
+            notice: None,
         }
     }
 }
@@ -166,7 +207,11 @@ impl Playback {
             let mut player = player;
             // the track already recorded in the shuffle history, until the next one starts
             let mut recorded: Option<ItemId> = None;
-            for event in player.receiver() {
+            while let Some(event) = player.next_event() {
+                if matches!(event, PlayerEvent::Tick) {
+                    player.handle(event);
+                    continue;
+                }
                 record_heard(&event, &mut recorded, &queue_meta_reader, &history_reader);
                 // las Position mientras suena no avisan (la UI ya repinta sola); el resto sí.
                 let is_position = matches!(event, PlayerEvent::Position { .. });
@@ -356,6 +401,43 @@ impl Playback {
         }
     }
 
+    /// Tracks without metadata yet: the current one and the next ones.
+    pub fn pending_tracks(&self) -> Vec<String> {
+        let current = self.status.lock().unwrap().track_uri.clone();
+        let ids: Vec<ItemId> = current
+            .and_then(|uri| to_item(&uri))
+            .map(|item| item.item_id)
+            .into_iter()
+            .chain(self.upcoming.lock().unwrap().iter().copied())
+            .collect();
+        let meta = self.queue_meta.lock().unwrap();
+        ids.iter().filter_map(|id| meta.get(id)).filter(|t| t.title.is_empty()).map(|t| t.uri.clone()).collect()
+    }
+
+    /// Metadata that arrived late, for the queue and the current track.
+    pub fn update_tracks(&self, tracks: &[crate::library::TrackRef]) {
+        let mut current = None;
+        {
+            let playing = self.status.lock().unwrap().track_uri.clone();
+            let mut queue = self.queue_meta.lock().unwrap();
+            for track in tracks {
+                let Some(meta) = to_item(&track.uri).and_then(|item| queue.get_mut(&item.item_id)) else { continue };
+                *meta = QueueTrack::from(track);
+                if playing.as_deref() == Some(&track.uri) {
+                    current = Some(meta.clone());
+                }
+            }
+        }
+        if let Some(meta) = current {
+            let mut s = self.status.lock().unwrap();
+            if s.track_uri.as_deref() == Some(&meta.uri) {
+                s.show(&meta);
+                s.meta_rev += 1;
+            }
+        }
+        self.notify();
+    }
+
     pub fn set_queue_behavior(&self, behavior: QueueBehavior) {
         self.status.lock().unwrap().queue_behavior = behavior;
         let _ = self
@@ -395,6 +477,17 @@ fn record_heard(
     }
 }
 
+fn show_waiting_track(s: &mut Status, queue_meta: &Mutex<HashMap<ItemId, QueueTrack>>, id: ItemId) {
+    s.position_at = None;
+    if let Some(meta) = queue_meta.lock().unwrap().get(&id) {
+        if s.track_uri.as_deref() != Some(&meta.uri) {
+            s.position = Duration::ZERO;
+            s.duration = meta.duration;
+        }
+        s.show(meta);
+    }
+}
+
 fn update_status(
     status: &Arc<Mutex<Status>>,
     queue_meta: &Arc<Mutex<HashMap<ItemId, QueueTrack>>>,
@@ -402,20 +495,30 @@ fn update_status(
 ) {
     let mut s = status.lock().unwrap();
     match event {
+        // nothing sounds yet: show the track that is being loaded
+        PlayerEvent::Waiting { item, paused } => {
+            s.playing = !paused;
+            s.notice = s.notice.filter(|n| *n != Notice::Unplayable);
+            show_waiting_track(&mut s, queue_meta, item.item_id);
+        }
+        PlayerEvent::Halted { item } => {
+            s.playing = false;
+            s.notice = Some(Notice::Unplayable);
+            show_waiting_track(&mut s, queue_meta, item.item_id);
+        }
+        PlayerEvent::Trouble(trouble) => {
+            s.notice = trouble.map(|t| match t {
+                Trouble::Connection => Notice::Reconnecting,
+                Trouble::AudioOutput => Notice::AudioOutput,
+            });
+        }
         PlayerEvent::Playing { path, position } | PlayerEvent::Resuming { path, position } => {
             s.playing = true;
             s.set_position(*position);
             s.duration = path.duration;
+            s.notice = s.notice.filter(|n| *n != Notice::Unplayable);
             if let Some(meta) = queue_meta.lock().unwrap().get(&path.item_id) {
-                s.title = Some(meta.title.clone());
-                s.artist = (!meta.artists.is_empty()).then(|| crate::library::join_artists(&meta.artists));
-                s.artists = meta.artists.clone();
-                s.artist_uris = meta.artist_uris.clone();
-                s.album = (!meta.album.is_empty()).then(|| meta.album.clone());
-                s.year = meta.year;
-                s.cover = meta.cover;
-                s.cover_large = meta.cover_large;
-                s.track_uri = Some(meta.uri.clone());
+                s.show(meta);
             }
         }
         PlayerEvent::Position { path, position } => {
@@ -450,6 +553,30 @@ fn update_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruptions_show_in_the_status() {
+        let uri = "spotify:track:0000000000000000000001";
+        let item = to_item(uri).unwrap();
+        let queued = QueueTrack { uri: uri.into(), title: "Invented title".into(), ..Default::default() };
+        let queue = Arc::new(Mutex::new(HashMap::from([(item.item_id, queued)])));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let seen = |event: PlayerEvent| {
+            update_status(&status, &queue, &event);
+            let s = status.lock().unwrap();
+            (s.playing, s.title.clone().unwrap_or_default(), s.notice)
+        };
+        let title = || "Invented title".to_string();
+        assert_eq!(seen(PlayerEvent::Waiting { item, paused: false }), (true, title(), None));
+        assert_eq!(
+            seen(PlayerEvent::Trouble(Some(Trouble::Connection))),
+            (true, title(), Some(Notice::Reconnecting))
+        );
+        assert_eq!(seen(PlayerEvent::Waiting { item, paused: true }), (false, title(), Some(Notice::Reconnecting)));
+        assert_eq!(seen(PlayerEvent::Trouble(None)), (false, title(), None));
+        assert_eq!(seen(PlayerEvent::Halted { item }), (false, title(), Some(Notice::Unplayable)));
+        assert_eq!(seen(PlayerEvent::Waiting { item, paused: false }), (true, title(), None));
+    }
 
     #[test]
     fn extrapolated_position() {

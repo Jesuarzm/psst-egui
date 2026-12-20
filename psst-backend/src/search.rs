@@ -256,6 +256,7 @@ fn api_get<T: serde::de::DeserializeOwned>(
             .bearer_auth(access_token)
             .query(query)
             .send()
+            .inspect_err(|e| log::warn!("web API: no answer: {}", if e.is_timeout() { "timed out" } else { "connection failed" }))
             .map_err(|e| ApiError::Other(e.to_string()))?;
         let status = response.status();
         if status.as_u16() == 429 {
@@ -266,6 +267,7 @@ fn api_get<T: serde::de::DeserializeOwned>(
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(Duration::from_secs)
                 .unwrap_or(Duration::from_secs(1));
+            log::warn!("web API: too many requests (429), wait {} s", wait.as_secs());
             if wait > MAX_RETRY_AFTER {
                 return Err(ApiError::Other(t!("backend.spotify_retry_after", secs = wait.as_secs()).to_string()));
             }
@@ -273,6 +275,7 @@ fn api_get<T: serde::de::DeserializeOwned>(
             continue;
         }
         if !status.is_success() {
+            log::warn!("web API: error {}", status.as_u16());
             return Err(ApiError::Status(status.as_u16(), response.text().unwrap_or_default()));
         }
         return response.json().map_err(|e| ApiError::Other(e.to_string()));

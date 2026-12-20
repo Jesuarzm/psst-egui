@@ -42,6 +42,7 @@ fn check(response: reqwest::blocking::Response) -> Result<reqwest::blocking::Res
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse().ok());
+    log::warn!("web API: error {}", status.as_u16());
     let body = response.text().unwrap_or_default();
     Err(status_message(status.as_u16(), &body, retry_after))
 }

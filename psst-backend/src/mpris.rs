@@ -43,7 +43,7 @@ async fn run(playback: Playback, session: Session) {
     {
         Ok(player) => player,
         Err(err) => {
-            eprintln!("mpris: could not register the D-Bus service ({err}); continuing without MPRIS");
+            log::warn!("mpris: could not register the D-Bus service ({err}); continuing without MPRIS");
             return;
         }
     };
@@ -129,6 +129,7 @@ async fn run(playback: Playback, session: Session) {
         dir
     };
 
+    let (cover_tx, mut cover_rx) = tokio::sync::mpsc::unbounded_channel::<(FileId, String)>();
     let mut last_status = PlaybackStatus::Stopped;
     let mut last_track_uri: Option<String> = None;
     let mut last_duration_us: i64 = -1;
@@ -181,14 +182,22 @@ async fn run(playback: Playback, session: Session) {
             last_cover = snap.art_cover;
             cached_art_url = match snap.art_cover {
                 Some(file_id) => {
+                    // downloaded apart: without network it takes long, and the rest must go on
                     let name = file_id.to_base16().unwrap_or_default();
                     let path = format!("{cover_cache_dir}/mpris-cover-{name}.jpg");
-                    let path_exists = std::path::Path::new(&path).exists();
-                    let ready = path_exists
-                        || cover::fetch_cover_bytes(&session, file_id)
-                            .await
-                            .is_ok_and(|bytes| std::fs::write(&path, &bytes).is_ok());
-                    ready.then(|| format!("file://{path}"))
+                    let url = format!("file://{path}");
+                    if std::path::Path::new(&path).exists() {
+                        Some(url)
+                    } else {
+                        let (session, cover_tx) = (session.clone(), cover_tx.clone());
+                        tokio::task::spawn_local(async move {
+                            let Ok(bytes) = cover::fetch_cover_bytes(&session, file_id).await else { return };
+                            if std::fs::write(&path, &bytes).is_ok() {
+                                let _ = cover_tx.send((file_id, url));
+                            }
+                        });
+                        None
+                    }
                 }
                 None => None,
             };
@@ -231,6 +240,13 @@ async fn run(playback: Playback, session: Session) {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
             _ = changed.notified() => {}
+            Some((file_id, url)) = cover_rx.recv() => {
+                if last_cover == Some(file_id) {
+                    cached_art_url = Some(url);
+                    // publish the metadata again, now with the cover
+                    last_duration_us = -1;
+                }
+            }
         }
     }
 }

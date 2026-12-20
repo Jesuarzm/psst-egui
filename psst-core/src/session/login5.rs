@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use protobuf::well_known_types::duration::Duration as ProtoDuration;
 use protobuf::{Message, MessageField};
 use std::fmt::Formatter;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 use std::{error, fmt, thread};
 
 const MAX_LOGIN_TRIES: u8 = 3;
@@ -144,7 +144,7 @@ impl Login5 {
                         expires_in: Duration::from_secs(expiry_secs),
                         token_type: "Bearer".to_string(),
                         scopes: vec![],
-                        timestamp: Instant::now(),
+                        timestamp: SystemTime::now(),
                     });
                 }
                 Some(Response::Error(err)) => match err.enum_value() {
@@ -235,6 +235,11 @@ impl Login5 {
         Ok(())
     }
 
+    /// Forget the cached token, e.g. after the server rejected it.
+    pub fn invalidate(&self) {
+        *self.auth_token.lock() = None;
+    }
+
     /// Retrieve an `access_token` via Login5. The token is either requested first (slow), or
     /// retrieved from local cache (fast).
     ///
@@ -266,9 +271,13 @@ impl Login5 {
 
         log::debug!("Requesting new auth token");
 
+        let username = login_creds.username.clone().ok_or_else(|| {
+            Error::from(Login5Error::InvalidState("no username in the credentials".into()))
+        })?;
+
         // Conversion from psst protocol structs to librespot protocol structs
         let method = Login_method::StoredCredential(StoredCredential {
-            username: login_creds.username.clone().unwrap(),
+            username,
             data: auth_data,
             ..Default::default()
         });

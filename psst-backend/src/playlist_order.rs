@@ -1,6 +1,7 @@
 //! Local order of the playlist sidebar. Spotify's Web API can't reorder the library, so the
 //! "Recent" and "Custom" orders live only on disk here (`~/.cache/psst-tui/`).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::env;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,12 +105,12 @@ pub fn arrange<S: AsRef<str>>(uris: &[S], mode: SortMode, recents: &Recents, cus
     liked
 }
 
-/// Moves `uri` so it ends up in front of what is now at `slot` (`order.len()` = at the end).
-pub fn move_to(order: &mut Vec<String>, uri: &str, slot: usize) {
-    let Some(from) = order.iter().position(|u| u == uri) else { return };
-    let item = order.remove(from);
+/// Moves `item` so it ends up in front of what is now at `slot` (`order.len()` = at the end).
+pub fn move_to<T: Borrow<Q>, Q: PartialEq + ?Sized>(order: &mut Vec<T>, item: &Q, slot: usize) {
+    let Some(from) = order.iter().position(|i| i.borrow() == item) else { return };
+    let moved = order.remove(from);
     let slot = if slot > from { slot - 1 } else { slot }.min(order.len());
-    order.insert(slot, item);
+    order.insert(slot, moved);
 }
 
 #[cfg(test)]

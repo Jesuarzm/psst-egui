@@ -14,6 +14,31 @@ fn is_han(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c)
 }
 
+/// Latin letters only, accents included: what a romanization has to be.
+fn is_latin(text: &str) -> bool {
+    let latin = |c: char| c < '\u{250}' || ('\u{2b0}'..='\u{36f}').contains(&c) || ('\u{1e00}'..='\u{1eff}').contains(&c);
+    text.chars().any(char::is_alphabetic) && text.chars().filter(|c| c.is_alphabetic()).all(latin)
+}
+
+/// Pronunciation of each line: what the lyrics source sent and, for the lines it left out,
+/// the one worked out here. Also tells whether the source's was used.
+pub fn pronunciation(lines: &[String], from_source: Option<&[String]>) -> (Vec<String>, bool) {
+    let own = romanize_lines(lines);
+    let Some(from_source) = from_source.filter(|s| s.len() == lines.len()) else {
+        return (own, false);
+    };
+    let mut used = false;
+    let merged = lines.iter().zip(own).zip(from_source).map(|((line, own), sent)| {
+        // a line already in Latin letters needs none
+        if is_latin(line) || !is_latin(sent) {
+            return own;
+        }
+        used = true;
+        sent.trim().to_string()
+    });
+    (merged.collect(), used)
+}
+
 pub fn romanize_lines(lines: &[String]) -> Vec<String> {
     let song_has_kana = lines.iter().any(|l| l.chars().any(is_kana));
     let has_cjk = lines.iter().any(|l| l.chars().any(|c| is_kana(c) || is_han(c)));
@@ -194,6 +219,20 @@ mod tests {
     #[test]
     fn chinese_gets_pinyin_with_tones() {
         assert_eq!(one("我爱你，你是我的一切"), "wǒ ài nǐ, nǐ shì wǒ de yī qiè");
+    }
+
+    #[test]
+    fn the_source_goes_first() {
+        let v = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let lines = v(&["紙の船", "ありがとう", "Paper boat", "바람", "私は学生です"]);
+        let sent = v(&["kami no fune", "", "peipā bōto", "baram", "私は学生です"]);
+        let (out, used) = pronunciation(&lines, Some(&sent));
+        assert_eq!(out, v(&["kami no fune", "arigatō", "", "baram", "watashi wa gakusei desu"]));
+        assert!(used);
+        // nothing usable from the source, or not for these lines
+        assert!(!pronunciation(&lines, Some(&v(&["", "", "x", "", ""]))).1);
+        assert_eq!(pronunciation(&lines, Some(&sent[..2])), (romanize_lines(&lines), false));
+        assert_eq!(pronunciation(&lines, None), (romanize_lines(&lines), false));
     }
 
     #[test]

@@ -28,6 +28,42 @@ pub enum Error {
 
 impl error::Error for Error {}
 
+impl Error {
+    /// Status code, when the server answered an HTTP request with an error.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::AudioFetchingError(err) => match err.downcast_ref::<ureq::Error>() {
+                Some(ureq::Error::StatusCode(code)) => Some(*code),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether trying again later can help (no network, lost session, busy server), as
+    /// opposed to a track that is not available or cannot be decoded.
+    pub fn is_temporary(&self) -> bool {
+        use io::ErrorKind::*;
+        match self {
+            Self::SessionDisconnected
+            | Self::ConnectionFailed
+            | Self::SendError
+            | Self::RecvTimeoutError(_)
+            | Self::InvalidStateError(_) => true,
+            Self::AuthFailed { code } => matches!(code, 0 | 2 | 5),
+            Self::IoError(err) => !matches!(
+                err.kind(),
+                NotFound | PermissionDenied | InvalidData | InvalidInput | Unsupported | BrokenPipe
+            ),
+            Self::AudioFetchingError(_) => match self.http_status() {
+                Some(code) => matches!(code, 401 | 403 | 408 | 425 | 429 | 500..=599),
+                None => true,
+            },
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

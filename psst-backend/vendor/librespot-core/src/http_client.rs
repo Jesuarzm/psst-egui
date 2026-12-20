@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::OnceLock,
+    future::Future,
     time::{Duration, Instant},
 };
 
@@ -33,6 +33,9 @@ use crate::{
     date::Date,
     version::{FALLBACK_USER_AGENT, VERSION_STRING, spotify_version},
 };
+
+// psst-egui patch, see `HttpClient::with_timeout`
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 // The 30 seconds interval is documented by Spotify, but the calls per interval
 // is a guesstimate and probably subject to licensing (purchasing extra calls)
@@ -98,7 +101,7 @@ type HyperClient = Client<ProxyConnector<HttpsConnector<HttpConnector>>, Full<by
 pub struct HttpClient {
     user_agent: HeaderValue,
     proxy_url: Option<Url>,
-    hyper_client: OnceLock<HyperClient>,
+    hyper_client: Mutex<Option<HyperClient>>,
 
     // while the DashMap variant is more performant, our level of concurrency
     // is pretty low so we can save pulling in that extra dependency
@@ -142,7 +145,7 @@ impl HttpClient {
         Self {
             user_agent,
             proxy_url: proxy_url.cloned(),
-            hyper_client: OnceLock::new(),
+            hyper_client: Mutex::new(None),
             rate_limiter,
         }
     }
@@ -176,9 +179,25 @@ impl HttpClient {
         Ok(client)
     }
 
-    fn hyper_client(&self) -> &HyperClient {
+    fn hyper_client(&self) -> HyperClient {
         self.hyper_client
-            .get_or_init(|| Self::try_create_hyper_client(self.proxy_url.as_ref()).unwrap())
+            .lock()
+            .get_or_insert_with(|| Self::try_create_hyper_client(self.proxy_url.as_ref()).unwrap())
+            .clone()
+    }
+
+    /// psst-egui patch: limit the time of a request. The HTTP/2 connection is shared, and when it
+    /// dies without an error (suspended computer, changed network) every later request would wait
+    /// on it, so a timeout also discards the client with its connections.
+    async fn with_timeout<T>(&self, request: impl Future<Output = T>) -> Result<T, Error> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, request).await {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                warn!("No answer from the server, dropping the HTTP connections");
+                *self.hyper_client.lock() = None;
+                Err(Error::deadline_exceeded("no answer from the server"))
+            }
+        }
     }
 
     pub async fn request(&self, req: Request<Bytes>) -> Result<Response<Incoming>, Error> {
@@ -198,7 +217,7 @@ impl HttpClient {
             *req.headers_mut() = parts.headers.clone();
 
             let request = self.request_fut(req)?;
-            let response = request.await;
+            let response = self.with_timeout(request).await?;
 
             if let Ok(response) = &response {
                 let code = response.status();
@@ -226,7 +245,10 @@ impl HttpClient {
 
     pub async fn request_body(&self, req: Request<Bytes>) -> Result<Bytes, Error> {
         let response = self.request(req).await?;
-        Ok(response.into_body().collect().await?.to_bytes())
+        Ok(self
+            .with_timeout(response.into_body().collect())
+            .await??
+            .to_bytes())
     }
 
     pub fn request_stream(&self, req: Request<Bytes>) -> Result<IntoStream<ResponseFuture>, Error> {

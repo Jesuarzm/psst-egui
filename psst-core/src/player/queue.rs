@@ -163,14 +163,14 @@ impl Queue {
     }
 
     pub fn get_following(&self) -> Option<&PlaybackItem> {
-        if let Some(position) = self.positions.get(self.position).copied() {
-            if let Some(item) = self.items.get(position) {
-                return Some(item);
-            }
-        } else {
-            return self.user_items.first();
+        if let Some(added) = self.user_items.get(self.user_items_position) {
+            return Some(added);
         }
-        None
+        if self.items.is_empty() {
+            return None;
+        }
+        let position = self.positions.get(self.following_position()).copied()?;
+        self.items.get(position)
     }
 
     fn previous_position(&self) -> usize {
@@ -267,6 +267,21 @@ mod tests {
         assert_eq!(current(&queue), playing);
         let at = all.iter().position(|i| *i == playing).unwrap();
         assert_eq!(queue.upcoming(50), all[at + 1..].to_vec());
+    }
+
+    #[test]
+    fn following_is_the_next_track() {
+        let all = items(3);
+        let mut queue = Queue::new();
+        assert!(queue.get_following().is_none());
+        queue.fill(all.clone(), 1);
+        assert_eq!(queue.get_following(), Some(&all[2]));
+        queue.skip_to_following();
+        assert_eq!(queue.get_following(), None);
+        queue.set_behaviour(QueueBehavior::LoopAll);
+        assert_eq!(queue.get_following(), Some(&all[0]));
+        queue.set_behaviour(QueueBehavior::LoopTrack);
+        assert_eq!(queue.get_following(), Some(&all[2]));
     }
 
     #[test]

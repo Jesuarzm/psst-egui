@@ -1,9 +1,16 @@
 use std::sync::mpsc;
 
 use eframe::egui;
-use psst_backend::{login, search, settings, translate, updates};
+use psst_backend::{
+    login,
+    lyrics::{self, LyricsSource, SourceChoice},
+    playlist_order, search, settings, translate, updates,
+};
 
-use crate::theme::{self, ThemeSource};
+use crate::{
+    reorder::{self, Reorder},
+    theme::{self, ThemeSource},
+};
 
 const DEEPL_URL: &str = "https://www.deepl.com/pro-api";
 const LIBRETRANSLATE_URL: &str = "https://github.com/LibreTranslate/LibreTranslate";
@@ -34,11 +41,79 @@ pub struct Prefs {
     /// one of "auto", "en", "es"
     pub ui_language: &'static str,
     pub karaoke_words: bool,
+    pub prefer_word_sync: bool,
+    /// 0 = automatic
+    pub lyrics_context: u8,
 }
+
+/// The lyrics sources, edited in the same section but not `Copy`.
+#[derive(Clone, PartialEq)]
+pub struct SourcePrefs {
+    /// every source, in the user's order
+    pub choices: Vec<SourceChoice>,
+    /// another LyricsPlus instance
+    pub lyricsplus_url: Option<String>,
+}
+
+impl SourcePrefs {
+    pub fn for_search(&self) -> lyrics::Sources {
+        lyrics::Sources {
+            order: self.choices.iter().filter(|c| c.enabled).map(|c| c.source).collect(),
+            lyricsplus_url: self.lyricsplus_url.clone(),
+        }
+    }
+}
+
+pub const MAX_LYRICS_CONTEXT: u8 = 5;
 
 /// Normalizes a stored `ui_language` value to one of the selector options.
 pub fn ui_language_option(value: &str) -> &'static str {
     settings::UI_LANGUAGES.into_iter().find(|code| *code == value).unwrap_or("auto")
+}
+
+/// Grip, number, name and switch of a lyrics source. The response is the one of the row,
+/// without the switch.
+fn source_row(ui: &mut egui::Ui, number: usize, choice: &mut SourceChoice) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 34.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let response = ui.interact(rect, ui.id().with(("lyrics_source", choice.source)), egui::Sense::click());
+    let fill = if response.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { theme::card_fill() };
+    ui.painter().rect_filled(rect, theme::rounding(), fill);
+    let weak = ui.visuals().weak_text_color();
+    for dy in [-4.0, 0.0, 4.0] {
+        let y = rect.center().y + dy;
+        ui.painter().hline(rect.left() + 12.0..=rect.left() + 24.0, y, egui::Stroke::new(1.5_f32, weak));
+    }
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(12.0, 0.0)).with_min_x(rect.left() + 36.0))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    // labels that can't be selected leave the press to the row
+    row.add(egui::Label::new(egui::RichText::new(number.to_string()).weak()).selectable(false));
+    let name = egui::RichText::new(choice.source.label());
+    row.add(egui::Label::new(if choice.enabled { name } else { name.weak() }).selectable(false));
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        switch(ui, &mut choice.enabled, choice.source.label());
+    });
+    response.on_hover_cursor(egui::CursorIcon::Grab)
+}
+
+fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(34.0, 18.0), egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, label));
+    // instant in Fast mode, where `animation_time` is 0
+    let t = ui.ctx().animate_bool_responsive(response.id, *on);
+    let visuals = ui.style().interact(&response);
+    let off = ui.visuals().widgets.inactive.bg_fill.lerp_to_gamma(ui.visuals().weak_text_color(), 0.35);
+    let radius = rect.height() / 2.0;
+    ui.painter().rect(rect, radius, off.lerp_to_gamma(theme::accent_color(), t), visuals.bg_stroke);
+    let x = egui::lerp(rect.left() + radius..=rect.right() - radius, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), radius - 3.0, ui.visuals().panel_fill);
 }
 
 /// Status line at the bottom of the window, translated when drawn.
@@ -72,6 +147,7 @@ pub struct Outcome {
     /// cambió la key de DeepL o la configuración de LibreTranslate
     pub deepl_changed: bool,
     pub new_prefs: Option<Prefs>,
+    pub new_sources: Option<SourcePrefs>,
     pub user_names_cleared: bool,
     pub new_ui_scale: Option<f32>,
     pub new_theme_source: Option<ThemeSource>,
@@ -110,6 +186,11 @@ pub struct SettingsUi {
     libre_url_input: String,
     libre_key_input: String,
     client_id_input: String,
+    /// `None` until edited: shows the saved one
+    lyricsplus_input: Option<String>,
+    /// whether the last address entered was valid and saved, to say so next to it
+    lyricsplus_saved: Option<bool>,
+    sources_reorder: Reorder<LyricsSource>,
     status: Option<Status>,
     connecting: Option<mpsc::Receiver<Result<(), String>>>,
     /// la escala se aplica al soltar: cambiar el zoom en pleno arrastre hace saltar el slider.
@@ -127,12 +208,20 @@ impl SettingsUi {
             libre_url_input: translate::libretranslate_url().unwrap_or_default(),
             libre_key_input: String::new(),
             client_id_input: search::webapi_client_id().unwrap_or_default(),
+            lyricsplus_input: None,
+            lyricsplus_saved: None,
+            sources_reorder: Reorder::default(),
             status: None,
             connecting: None,
             scale_input: settings::DEFAULT_UI_SCALE,
             scale_dragging: false,
             update_check: UpdateCheck::Idle,
         }
+    }
+
+    /// A row is being dragged: Esc puts it back instead of closing the page.
+    pub fn dragging(&self) -> bool {
+        self.sources_reorder.lifted().is_some()
     }
 
     /// Runs every frame, open or not: finishes a Web API login started from the page.
@@ -166,7 +255,7 @@ impl SettingsUi {
     }
 
     /// Full-page settings: section list on the left, the selected section on the right.
-    pub fn page(&mut self, ui: &mut egui::Ui, ui_scale: f32, prefs: Prefs) -> Outcome {
+    pub fn page(&mut self, ui: &mut egui::Ui, ui_scale: f32, prefs: Prefs, sources: &SourcePrefs) -> Outcome {
         let mut outcome = Outcome::default();
         ui.horizontal(|ui| {
             if ui.button(t!("settings.back")).on_hover_text("Esc").clicked() {
@@ -192,7 +281,8 @@ impl SettingsUi {
             });
 
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(16.0, 0.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // moving a lifted row must not drag the page along
+            egui::ScrollArea::vertical().auto_shrink(false).drag_to_scroll(!self.dragging()).show(ui, |ui| {
                 ui.set_max_width(620.0);
                 ui.heading(self.section.title());
                 ui.add_space(8.0);
@@ -205,7 +295,7 @@ impl SettingsUi {
                             outcome.logged_out = true;
                         }
                     }
-                    Section::Lyrics => self.lyrics_section(ui, prefs, &mut outcome),
+                    Section::Lyrics => self.lyrics_section(ui, prefs, sources, &mut outcome),
                     Section::Search => self.search_section(ui, &mut outcome),
                     Section::About => self.about_section(ui, ui_scale),
                     Section::Cache => {
@@ -302,11 +392,30 @@ impl SettingsUi {
         }
     }
 
-    fn lyrics_section(&mut self, ui: &mut egui::Ui, prefs: Prefs, outcome: &mut Outcome) {
+    fn lyrics_section(&mut self, ui: &mut egui::Ui, prefs: Prefs, sources: &SourcePrefs, outcome: &mut Outcome) {
         let mut new_prefs = outcome.new_prefs.unwrap_or(prefs);
         ui.checkbox(&mut new_prefs.karaoke_words, t!("settings.karaoke_words"))
             .on_hover_text(t!("settings.karaoke_words_tooltip"));
-        ui.add_space(6.0);
+        ui.checkbox(&mut new_prefs.prefer_word_sync, t!("settings.prefer_word_sync"))
+            .on_hover_text(t!("settings.prefer_word_sync_tooltip"));
+        ui.horizontal(|ui| {
+            ui.label(t!("settings.lyrics_context"));
+            let label = |lines: u8| if lines == 0 { t!("settings.lyrics_context_auto").to_string() } else { lines.to_string() };
+            egui::ComboBox::from_id_salt("lyrics_context")
+                .selected_text(label(new_prefs.lyrics_context))
+                .show_ui(ui, |ui| {
+                    for lines in 0..=MAX_LYRICS_CONTEXT {
+                        ui.selectable_value(&mut new_prefs.lyrics_context, lines, label(lines));
+                    }
+                })
+                .response
+                .on_hover_text(t!("settings.lyrics_context_tooltip"));
+        });
+        self.sources_list(ui, sources, outcome);
+
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new(t!("settings.translation_heading")).size(16.0));
+        ui.add_space(4.0);
         ui.checkbox(&mut new_prefs.translate_auto, t!("settings.translate_auto"))
             .on_hover_text(t!("settings.translate_auto_tooltip"));
         ui.horizontal(|ui| {
@@ -382,6 +491,100 @@ impl SettingsUi {
             }
         });
         ui.hyperlink_to(t!("settings.libre_link"), LIBRETRANSLATE_URL);
+    }
+
+    /// Lyrics sources: a switch for each, moved by press and hold, and the LyricsPlus instance.
+    fn sources_list(&mut self, ui: &mut egui::Ui, saved: &SourcePrefs, outcome: &mut Outcome) {
+        let mut new = saved.clone();
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(t!("settings.lyrics_sources")).size(16.0));
+            let default = lyrics::in_default_order(&new.choices);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(default != new.choices, egui::Button::new(t!("sidebar.reset_order"))).clicked() {
+                    new.choices = default;
+                }
+            });
+        });
+        ui.label(egui::RichText::new(t!("settings.lyrics_sources_hint")).weak());
+        ui.add_space(4.0);
+
+        self.sources_reorder.begin(ui.ctx());
+        let lifted = self.sources_reorder.lifted().copied();
+        let (mut rows, mut pressed) = (Vec::new(), None);
+        for (i, choice) in new.choices.iter_mut().enumerate() {
+            let before = choice.enabled;
+            let response = ui
+                .scope(|ui| {
+                    if lifted == Some(choice.source) {
+                        // its place stays, faded, while the row itself follows the pointer
+                        ui.set_opacity(0.35);
+                    }
+                    source_row(ui, i + 1, choice)
+                })
+                .inner;
+            if !self.sources_reorder.clickable() {
+                choice.enabled = before;
+            }
+            if Reorder::<LyricsSource>::pressed(ui, &response) {
+                pressed = Some(choice.source);
+            }
+            rows.push((choice.source, response.rect));
+        }
+        let moved = self.sources_reorder.update(ui, &rows, pressed);
+        if let Some((source, top_left, width)) = moved.lifted {
+            if let Some(i) = new.choices.iter().position(|c| c.source == source) {
+                reorder::floating(ui.ctx(), "lyrics_source_lifted", top_left, width, |ui| {
+                    source_row(ui, i + 1, &mut new.choices[i].clone());
+                });
+            }
+        }
+        if let Some((source, slot)) = moved.dropped {
+            if let Some(choice) = new.choices.iter().find(|c| c.source == source).copied() {
+                playlist_order::move_to(&mut new.choices, &choice, slot);
+            }
+        }
+        if new.choices.iter().all(|c| !c.enabled) {
+            ui.label(egui::RichText::new(t!("settings.lyrics_sources_none")).color(ui.visuals().warn_fg_color));
+        }
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(t!("settings.lyrics_privacy")).small().weak());
+
+        ui.add_space(8.0);
+        ui.label(t!("settings.lyricsplus_instance")).on_hover_text(t!("settings.lyricsplus_tooltip"));
+        ui.horizontal(|ui| {
+            let saved_url = saved.lyricsplus_url.clone().unwrap_or_default();
+            let mut typed = self.lyricsplus_input.clone().unwrap_or_else(|| saved_url.clone());
+            let field = egui::TextEdit::singleline(&mut typed).hint_text(lyrics::DEFAULT_LYRICSPLUS_URL).desired_width(330.0);
+            let field = ui.add(field).on_hover_text(t!("settings.lyricsplus_tooltip"));
+            if field.changed() {
+                self.lyricsplus_input = Some(typed.clone());
+                self.lyricsplus_saved = None;
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let changed = typed.trim() != saved_url;
+            if changed & (ui.add_enabled(changed, egui::Button::new(t!("settings.save"))).clicked() || enter) {
+                let url = lyrics::parse_lyricsplus_url(&typed);
+                self.lyricsplus_saved = Some(url.is_ok());
+                if let Ok(url) = url {
+                    new.lyricsplus_url = url;
+                    self.lyricsplus_input = None;
+                }
+            }
+            if ui.add_enabled(saved.lyricsplus_url.is_some(), egui::Button::new(t!("settings.lyricsplus_public"))).clicked() {
+                new.lyricsplus_url = None;
+                self.lyricsplus_input = None;
+                self.lyricsplus_saved = Some(true);
+            }
+        });
+        match self.lyricsplus_saved {
+            Some(true) => drop(ui.label(egui::RichText::new(t!("settings.lyricsplus_saved")).weak())),
+            Some(false) => drop(ui.label(egui::RichText::new(t!("settings.lyricsplus_bad_url")).color(ui.visuals().warn_fg_color))),
+            None => {}
+        }
+        if new != *saved {
+            outcome.new_sources = Some(new);
+        }
     }
 
     fn about_section(&mut self, ui: &mut egui::Ui, ui_scale: f32) {

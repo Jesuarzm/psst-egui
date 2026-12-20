@@ -131,7 +131,12 @@ impl App {
         if playlist.cover_url.is_none() {
             playlist.cover_url = hit.image.clone();
         }
-        self.tracks = self.rt.block_on(library::tracks(&self.session, &playlist.uri));
+        let Some(tracks) = self.rt.block_on(library::tracks(&self.session, &playlist.uri)) else {
+            self.toast = Some((t!("browse.open_playlist_failed").to_string(), std::time::Instant::now()));
+            return;
+        };
+        self.tracks = tracks;
+        self.request_pending_tracks();
         self.loaded_playlist_uri = Some(playlist.uri.clone());
         self.tracks_label = crate::playlist_name(&playlist.name).into_owned();
         self.resolve_owner_name_for(&playlist);

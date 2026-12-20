@@ -5,6 +5,41 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-20
+
+### Added
+- More lyrics sources besides Spotify and LRCLIB: LyricsPlus, Better Lyrics, KuGou, YouTube Music and Unison. Several time every word. They are asked in parallel and the first in priority order that has the song wins, in 5 seconds at most. Results for another recording (live takes, covers, the sung version of an instrumental, a different length) are skipped. A source that fails three times in a row is paused for 5 minutes, and for longer each time (up to an hour) if it still fails afterwards; one that answers "too many requests" is paused for as long as it asks. Only temporary errors are retried.
+- Settings → Lyrics and translation → Lyrics sources: a switch for each source, and their priority, changed by holding one and dragging it. "Reset order" goes back to the default. Saved lyrics from a source that is turned off are replaced when another one has the song.
+- The LyricsPlus server can be changed there too, in case the public one is down.
+- "Prefer lyrics timed by word" (Settings → Lyrics and translation, on by default): lyrics timed only by line are shown right away, and the other sources are asked for up to 3 seconds for a version of the same recording with word times. It also applies, once, to lyrics already saved.
+- "Try another source" in the lyrics view replaces the lyrics with the next source's, and remembers it.
+- Translations and pronunciation that come with the lyrics (KuGou, Unison, Better Lyrics or LyricsPlus, for some songs) are used before DeepL or LibreTranslate, without spending quota, if they cover at least half of the lines. This also brings pronunciation to scripts other than Japanese and Chinese. The lyrics view says where the translation and the pronunciation come from.
+- "Context lines" (Settings → Lyrics and translation): how many lines are shown on each side of the current one. By default, 1 when the translation or the pronunciation is shown.
+- "No connection — reconnecting…" banner over the main view when the connection is lost, and "Connected" for a moment when it is back. Without a connection the lyrics sources are not asked; the lyrics load by themselves when it returns.
+- The source under the lyrics title links to its project; lyrics from Unison also credit, with a link, the person who submitted them.
+- Log file for diagnosing problems: `~/.cache/psst-tui/psst.log` (plus the previous one, about 5 MB in total). It records connections, API errors, rate limits, and player and audio device events; never titles, lyrics, IDs or account data.
+- When the playback stops because of the audio device or of tracks that can't be played, the bottom bar and Now Playing say so.
+- `PSST_NO_RESUME=1` starts without restoring the queue or opening a playlist, for testing.
+
+### Changed
+- "Loading", "no lyrics", "instrumental" and errors are shown in the style of the lyrics, with what each source said, in a few words, under "Details".
+- Instrumental breaks take less room: a small ♪, and only one for several in a row.
+
+### Fixed
+- A translation that arrived after switching to another source's lyrics could show for a moment under the wrong lines.
+- Playback stopping by itself, with the buttons doing nothing until a restart. Several causes:
+  - After suspending the computer, expired logins were still taken as valid, every track failed to load, and after three failures the player emptied its queue. Expiry now follows the real clock, a temporary failure is retried until the connection is back, and the queue is kept.
+  - A connection that died silently left requests waiting forever. They now have a time limit, after which the session reconnects with the saved login.
+  - A piece of a song that failed to download was never asked for again. The download now goes on from the last byte received, and so does the song.
+  - An audio device that stopped (headset turned off, sound server restarted) was never reopened, and could block the whole player. It is now reopened on the current default device and the song goes on from the same position.
+  - Pausing while a track was loading left the player in an invalid state.
+- Tracks shown as `spotify:track:…`, without artist or cover: opening a long playlist for the first time went over the request limit, and the failed tracks were never asked for again. They now show "loading…" and arrive in the background, with what is playing and the rest of the queue first.
+- Opening a playlist without a connection no longer freezes the window, and opening it again retries.
+- The next track is really loaded in advance (the current one was being loaded again instead), so there is less silence between songs.
+- The cover of the previous song stayed while the new one couldn't be loaded. A placeholder is shown instead, and the next song's cover is downloaded ahead.
+- A second "♪" under instrumental breaks, as if it were their translation. Lines without letters, or whose translation says the same, no longer show a translation or pronunciation, nor are they sent to be translated.
+- Every streamed song left a temporary file and a thread behind until the app was closed.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
@@ -65,6 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release.
 
+[0.5.0]: https://github.com/Jesuarzm/psst-egui/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Jesuarzm/psst-egui/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Jesuarzm/psst-egui/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Jesuarzm/psst-egui/compare/v0.2.0...v0.3.0

@@ -4,6 +4,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use crate::lyrics::{has_letters, SourceTranslation};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
@@ -342,13 +343,13 @@ pub fn already_in_target(lines: &[String], target_lang: &str) -> bool {
         .is_some_and(|info| info.lang() == target && info.confidence() >= MIN_DETECT_CONFIDENCE)
 }
 
-/// Líneas con texto, sin repetir (los coros se mandan una sola vez).
+/// Líneas con letras, sin repetir (los coros se mandan una sola vez).
 fn unique_lines(lines: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     lines
         .iter()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && seen.insert(*l))
+        .filter(|l| has_letters(l) && seen.insert(*l))
         .map(str::to_string)
         .collect()
 }
@@ -356,12 +357,65 @@ fn unique_lines(lines: &[String]) -> Vec<String> {
 /// Traducción de una letra, línea a línea (vacía donde no hace falta).
 pub struct Translation {
     pub lines: Vec<String>,
-    /// quién tradujo en este pedido; `None` si todo salió de caché
-    pub provider: Option<Provider>,
-    /// motivo del respaldo, si tradujo el proveedor secundario
-    pub fallback_reason: Option<String>,
-    /// la letra ya estaba en el idioma de destino
-    pub already_in_target: bool,
+    pub origin: Origin,
+}
+
+/// Where a translation came from. Only `Provider` spends quota.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Origin {
+    /// the lyrics are already in the target language
+    AlreadyInTarget,
+    /// it came with the lyrics
+    LyricsSource,
+    /// translated some other time
+    Saved,
+    /// asked for now; `fallback_reason`: why the secondary provider did it
+    Provider { provider: Provider, fallback_reason: Option<String> },
+}
+
+/// How well a language tag from a lyrics source serves a target language: 2 the same
+/// variant (or none given), 1 another variant, `None` another language or a romanization.
+fn language_match(tag: &str, target_lang: &str) -> Option<u8> {
+    let tag = tag.trim().to_lowercase().replace('_', "-");
+    let target = target_lang.to_lowercase();
+    let mut parts = tag.split('-');
+    let (language, variants) = (parts.next()?, parts.collect::<Vec<_>>());
+    let (wanted, wanted_variant) = target.split_once('-').unwrap_or((&target, ""));
+    if language != wanted || variants.contains(&"latn") {
+        return None;
+    }
+    // "ZH" is simplified Chinese for the translation providers
+    let other_variant = match wanted {
+        "zh" => variants.iter().any(|v| matches!(*v, "hant" | "tw" | "hk" | "mo")),
+        _ => !wanted_variant.is_empty() && !variants.is_empty() && !variants.contains(&wanted_variant),
+    };
+    Some(if other_variant { 1 } else { 2 })
+}
+
+/// The translation into `target_lang` that came with the lyrics, if it covers at least half
+/// of the lines with letters (sources leave out lines that stay the same, such as the English
+/// ones of a song in another language). `saved` fills the gaps, for free.
+fn from_lyrics_source(
+    original_lines: &[String],
+    translations: &[SourceTranslation],
+    target_lang: &str,
+    saved: impl Fn(&str) -> Option<String>,
+) -> Option<Vec<String>> {
+    let wanted: Vec<usize> = (0..original_lines.len()).filter(|&i| has_letters(&original_lines[i])).collect();
+    let covered = |t: &SourceTranslation| wanted.iter().filter(|&&i| t.lines.get(i).is_some_and(|l| has_letters(l))).count();
+    let (_, count, best) = translations
+        .iter()
+        .filter(|t| t.lines.len() == original_lines.len())
+        .filter_map(|t| Some((language_match(&t.lang, target_lang)?, covered(t), t)))
+        .filter(|(_, count, _)| *count > 0 && count * 2 >= wanted.len())
+        .max_by_key(|(quality, count, _)| (*quality, *count))?;
+    let mut lines = vec![String::new(); original_lines.len()];
+    for &i in &wanted {
+        let own = Some(best.lines[i].trim()).filter(|l| has_letters(l)).map(str::to_string);
+        lines[i] = own.or_else(|| saved(original_lines[i].trim())).unwrap_or_default();
+    }
+    log::debug!("translation from the lyrics source: {count} of {} lines", wanted.len());
+    Some(lines)
 }
 
 fn map_lines(original_lines: &[String], by_line: &HashMap<String, String>) -> Vec<String> {
@@ -371,15 +425,28 @@ fn map_lines(original_lines: &[String], by_line: &HashMap<String, String>) -> Ve
         .collect()
 }
 
-/// Traducción sin pedir nada a ningún proveedor (cachés o letra ya en el
-/// idioma de destino). `None` si faltaría al menos una línea.
-pub fn cached_translation(track_uri: &str, target_lang: &str, original_lines: &[String]) -> Option<Translation> {
-    let from_cache = |lines| Translation { lines, provider: None, fallback_reason: None, already_in_target: false };
-    if let Some(cached) = song_cache().get(&format!("{track_uri}:{target_lang}")) {
-        return Some(from_cache(cached.clone()));
-    }
+/// A translation that costs nothing: not needed, sent by the lyrics source, or saved from
+/// another time, in that order. `None` if a line would be missing.
+pub fn free_translation(
+    track_uri: &str,
+    target_lang: &str,
+    original_lines: &[String],
+    from_source: &[SourceTranslation],
+) -> Option<Translation> {
     if already_in_target(original_lines, target_lang) {
-        return Some(Translation { already_in_target: true, ..from_cache(vec![String::new(); original_lines.len()]) });
+        return Some(Translation { lines: vec![String::new(); original_lines.len()], origin: Origin::AlreadyInTarget });
+    }
+    let saved = |line: &str| line_cache().lock().unwrap().get(&line_key(target_lang, line)).cloned();
+    if let Some(lines) = from_lyrics_source(original_lines, from_source, target_lang, saved) {
+        return Some(Translation { lines, origin: Origin::LyricsSource });
+    }
+    let from_cache = |lines| Translation { lines, origin: Origin::Saved };
+    if let Some(cached) = song_cache().get(&format!("{track_uri}:{target_lang}")) {
+        // saved before runs of pauses were shown as one, and maybe for another source's lyrics
+        let cached = crate::lyrics::collapse_pauses(cached);
+        if cached.len() == original_lines.len() {
+            return Some(from_cache(cached));
+        }
     }
     let cache = line_cache().lock().unwrap();
     let mut by_line = HashMap::new();
@@ -390,15 +457,16 @@ pub fn cached_translation(track_uri: &str, target_lang: &str, original_lines: &[
     Some(from_cache(map_lines(original_lines, &by_line)))
 }
 
-/// Traduce la letra pidiendo al proveedor solo las líneas que no están en caché.
+/// The free translation if there is one; otherwise asks the provider, only for the lines not saved.
 pub fn translate_lyrics(
     track_uri: &str,
     target_lang: &str,
     original_lines: &[String],
+    from_source: &[SourceTranslation],
     options: Options,
 ) -> Result<Translation, String> {
-    if let Some(cached) = cached_translation(track_uri, target_lang, original_lines) {
-        return Ok(cached);
+    if let Some(free) = free_translation(track_uri, target_lang, original_lines, from_source) {
+        return Ok(free);
     }
     let unique = unique_lines(original_lines);
     let mut by_line = HashMap::new();
@@ -425,9 +493,7 @@ pub fn translate_lyrics(
     }
     Ok(Translation {
         lines: map_lines(original_lines, &by_line),
-        provider: Some(provider),
-        fallback_reason,
-        already_in_target: false,
+        origin: Origin::Provider { provider, fallback_reason },
     })
 }
 
@@ -441,7 +507,7 @@ mod tests {
 
     #[test]
     fn deduplica_y_salta_vacias() {
-        let l = lines(&["Hola", "", "  Hola ", "Adiós", "   "]);
+        let l = lines(&["Hola", "", "  Hola ", "♪", "Adiós", "   ", "1, 2"]);
         assert_eq!(unique_lines(&l), lines(&["Hola", "Adiós"]));
     }
 
@@ -476,6 +542,60 @@ mod tests {
         let by_line: HashMap<String, String> = [("Hola".to_string(), "Hello".to_string())].into();
         let l = lines(&["Hola", "", " Hola"]);
         assert_eq!(map_lines(&l, &by_line), lines(&["Hello", "", "Hello"]));
+    }
+
+    /// Nothing is asked for lyrics already in the target language, whatever the source sends.
+    #[test]
+    fn lyrics_in_the_target_language_come_first() {
+        let es = lines(&[
+            "El mercado abre temprano los sábados y la gente compra fruta fresca",
+            "",
+            "Después del mediodía los puestos cierran y las calles quedan tranquilas",
+        ]);
+        let sent = SourceTranslation { lang: "es".into(), lines: lines(&["Otra cosa", "", "Otra más"]) };
+        for from_source in [vec![], vec![sent]] {
+            // `Some` here is what keeps `translate_lyrics` from asking a provider
+            let t = free_translation("spotify:track:test", "ES", &es, &from_source).unwrap();
+            assert_eq!((t.origin, t.lines), (Origin::AlreadyInTarget, lines(&["", "", ""])));
+        }
+    }
+
+    #[test]
+    fn language_tags_of_the_sources() {
+        assert_eq!(language_match("es", "ES"), Some(2));
+        assert_eq!(language_match("es-419", "ES"), Some(2));
+        assert_eq!(language_match("en", "EN-US"), Some(2));
+        assert_eq!(language_match("en_GB", "EN-US"), Some(1));
+        assert_eq!(language_match("pt-BR", "PT-BR"), Some(2));
+        assert_eq!(language_match("zh-Hans-CN", "ZH"), Some(2));
+        assert_eq!(language_match("zh-Hant", "ZH"), Some(1));
+        assert_eq!(language_match("zh-Latn", "ZH"), None);
+        assert_eq!(language_match("fr", "ES"), None);
+        assert_eq!(language_match("", "ES"), None);
+    }
+
+    #[test]
+    fn translation_that_came_with_the_lyrics() {
+        let original = lines(&["Copper rain", "", "Two roofs", "Old map", "Slow tide"]);
+        let t = |lang: &str, v: &[&str]| SourceTranslation { lang: lang.into(), lines: lines(v) };
+        let nothing_saved = |_: &str| None;
+        let es = t("es", &["Lluvia de cobre", "", "Dos tejados", "", "//"]);
+        let get = |all: &[SourceTranslation]| from_lyrics_source(&original, all, "ES", nothing_saved);
+
+        // the empty and the filler lines stay empty, or take the saved translation
+        assert_eq!(get(&[es.clone()]).unwrap(), lines(&["Lluvia de cobre", "", "Dos tejados", "", ""]));
+        let saved = |l: &str| (l == "Old map").then(|| "Mapa viejo".to_string());
+        assert_eq!(from_lyrics_source(&original, &[es.clone()], "ES", saved).unwrap()[3], "Mapa viejo");
+
+        // another language, less than half of the lines, or misaligned: not used
+        assert_eq!(get(&[t("fr", &["Pluie", "", "Toits", "Carte", "Marée"])]), None);
+        assert_eq!(get(&[t("es", &["Lluvia de cobre", "", "", "", ""])]), None);
+        assert_eq!(get(&[t("es", &["Lluvia de cobre", "Dos tejados"])]), None);
+        assert_eq!(get(&[]), None);
+
+        // the fullest one wins
+        let full = t("es-MX", &["Lluvia", "", "Tejados", "Mapa", "Marea"]);
+        assert_eq!(get(&[es, full]).unwrap()[3], "Mapa");
     }
 
     #[test]

@@ -4,7 +4,10 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -15,6 +18,8 @@ use tempfile::NamedTempFile;
 pub enum StreamRequest {
     Preload { offset: u64, length: u64 },
     Blocked { offset: u64 },
+    /// Nobody will read the file any more.
+    Close,
 }
 
 pub struct StreamStorage {
@@ -54,6 +59,7 @@ impl StreamStorage {
                 downloaded: Mutex::new(RangeSet::new()),
                 requested: Mutex::new(RangeSet::new()),
                 condvar: Condvar::new(),
+                closed: AtomicBool::new(false),
             }),
         })
     }
@@ -85,6 +91,7 @@ impl StreamStorage {
                 downloaded: Mutex::new(downloaded_set),
                 requested: Mutex::new(requested_set),
                 condvar: Condvar::new(),
+                closed: AtomicBool::new(false),
             }),
         })
     }
@@ -111,6 +118,20 @@ impl StreamStorage {
     pub fn path(&self) -> &Path {
         self.file.path()
     }
+
+    /// Stop the downloads, and wake up any reader that waits for them with an error.
+    pub fn close(&self) {
+        self.data_map.close();
+        let _ = self.req_sender.send(StreamRequest::Close);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.data_map.closed.load(Ordering::SeqCst)
+    }
+}
+
+fn closed_error() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the audio stream was closed")
 }
 
 enum StreamFile {
@@ -186,17 +207,15 @@ impl Read for StreamReader {
                     offset: pos,
                     length: req_len,
                 })
-                .expect("Data request channel was closed");
+                .map_err(|_| closed_error())?;
         }
 
         // Block and wait until at least a part of the range is available, and read it.
         let ready_to_read_len = self.data_map.wait_for(position, |offset| {
             // Notify the servicing thread we are blocked, so it can possibly prioritize the
             // blocked offset.
-            self.req_sender
-                .send(StreamRequest::Blocked { offset })
-                .expect("Data request channel was closed");
-        });
+            let _ = self.req_sender.send(StreamRequest::Blocked { offset });
+        })?;
         assert!(ready_to_read_len > 0);
         self.reader
             .read(&mut buf[..ready_to_read_len.min(needed_len) as usize])
@@ -219,6 +238,7 @@ struct StreamDataMap {
     // requested ranges.
     downloaded: Mutex<RangeSet<u64>>,
     condvar: Condvar,
+    closed: AtomicBool,
 }
 
 impl StreamDataMap {
@@ -263,18 +283,28 @@ impl StreamDataMap {
         self.condvar.notify_all();
     }
 
+    fn close(&self) {
+        // under the lock, so a reader cannot miss the notification
+        let _downloaded = self.downloaded.lock();
+        self.closed.store(true, Ordering::SeqCst);
+        self.condvar.notify_all();
+    }
+
     /// Block, waiting until at least some data at given offset is downloaded.
     /// Returns length that is available.  See `self.mark_as_downloaded`.
-    fn wait_for(&self, offset: u64, blocking_callback: impl Fn(u64)) -> u64 {
+    fn wait_for(&self, offset: u64, blocking_callback: impl Fn(u64)) -> io::Result<u64> {
         let mut downloaded = self.downloaded.lock();
         let mut called_callback = false;
         loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(closed_error());
+            }
             if let Some(range) = downloaded.get(&offset) {
                 let (over_ofs, over_len) = range_to_offset_and_length(range);
                 let offset_from_overlapping = offset - over_ofs;
                 let available_len = over_len - offset_from_overlapping;
                 // There is `available_len` bytes of data downloaded, stop waiting.
-                break available_len;
+                break Ok(available_len);
             } else {
                 // Call the blocking callback, but only the first time we are waiting.
                 if !called_callback {

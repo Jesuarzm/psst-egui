@@ -19,6 +19,19 @@ pub async fn fetch_cover_rgba(session: &Session, file_id: FileId) -> Result<(Vec
     Ok((rgba.into_raw(), w, h))
 }
 
+/// Same, trying again for a while after a failure: otherwise a cover asked for without network
+/// would be missing until the app is restarted.
+pub async fn fetch_cover_rgba_retrying(session: &Session, file_id: FileId) -> Option<(Vec<u8>, u32, u32)> {
+    for wait in [2, 5, 10, 20, 40, 0] {
+        match fetch_cover_rgba(session, file_id).await {
+            Ok(image) => return Some(image),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(wait)).await,
+        }
+    }
+    log::warn!("could not download a cover");
+    None
+}
+
 pub fn fetch_url_rgba(url: &str) -> Result<(Vec<u8>, u32, u32), String> {
     let bytes = reqwest::blocking::get(url)
         .map_err(|e| e.to_string())?
@@ -83,7 +96,7 @@ pub async fn store_playlist_covers(session: &Session, playlists: &[PlaylistRef])
                     let _ = std::fs::rename(&tmp, &path);
                 }
             }
-            Err(e) => eprintln!("playlists: could not download the cover for {}: {e}", p.uri),
+            Err(e) => log::warn!("playlists: could not download a cover: {e}"),
         }
     }
     let Ok(entries) = std::fs::read_dir(&dir) else { return };

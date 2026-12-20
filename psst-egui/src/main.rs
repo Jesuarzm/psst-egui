@@ -5,12 +5,15 @@ rust_i18n::i18n!("../locales", fallback = "en");
 
 mod anim;
 mod browse_view;
+mod connection;
 mod fonts;
 mod image_cache;
 mod karaoke;
 mod lyrics_anim;
+mod lyrics_status;
 mod overlay;
 mod playlist_edit;
+mod reorder;
 mod search_view;
 mod settings_ui;
 mod sidebar;
@@ -28,64 +31,96 @@ use psst_backend::{
     login,
     lyrics::{self, LyricLine},
     mpris,
-    playback::{Playback, QueueSource, QueueTrack},
-    resume, romanize, search, settings, sysvolume::SystemVolume, translate,
+    net,
+    playback::{Notice, Playback, QueueSource, QueueTrack},
+    resume, romanize, search, settings, sysvolume::SystemVolume, track_meta::TrackLoader, translate,
 };
 
-/// Respuestas del hilo de letras, para la pista `uri`.
-enum LyricsMsg {
-    Retrying { uri: String },
-    /// la letra y su pronunciación, línea a línea
-    Done { uri: String, result: Result<(lyrics::Lyrics, Vec<String>), lyrics::LyricsError> },
+use lyrics_status::LyricsStatus;
+
+/// An answer from the lyrics thread.
+struct LyricsMsg {
+    /// the search it belongs to; older ones are ignored
+    search: u64,
+    found: LyricsFound,
 }
 
-/// Respuesta del hilo de traducción, para la pista `uri` en `lang`.
+enum LyricsFound {
+    /// lyrics and their pronunciation, line by line; `more`: still looking for better ones
+    Lyrics { lyrics: Box<lyrics::Lyrics>, pronunciation: Pronunciation, more: bool },
+    /// the ones already shown are the best there is
+    KeepCurrent,
+    Miss(lyrics::Miss),
+    /// "Try another source" found none
+    NoOther(lyrics::Miss),
+}
+
+#[derive(Default)]
+struct Pronunciation {
+    lines: Vec<String>,
+    /// at least in part, it came with the lyrics
+    from_source: bool,
+}
+
+impl LyricsFound {
+    fn lyrics(lyrics: lyrics::Lyrics, more: bool) -> Self {
+        let texts: Vec<String> = lyrics.lines.iter().map(|line| line.text.clone()).collect();
+        let (lines, from_source) = romanize::pronunciation(&texts, lyrics.romanization.as_deref());
+        LyricsFound::Lyrics { pronunciation: Pronunciation { lines, from_source }, lyrics: Box::new(lyrics), more }
+    }
+}
+
+/// An answer from the translation thread.
 struct TranslationMsg {
-    uri: String,
-    lang: String,
+    /// the request it belongs to; older ones are ignored
+    request: u64,
     /// `Ok(None)`: bajo demanda y sin traducción guardada (no se pidió nada).
     result: Result<Option<translate::Translation>, String>,
 }
 
-/// Kept as data and translated at draw time, so a UI language switch applies immediately.
-enum LyricsStatus {
-    NothingPlaying,
-    Loading,
-    Retrying,
-    Instrumental,
-    NotFound,
-    Failed(String),
-}
-
-impl LyricsStatus {
-    fn text(&self) -> String {
-        match self {
-            LyricsStatus::NothingPlaying => t!("lyrics.nothing_playing").to_string(),
-            LyricsStatus::Loading => t!("lyrics.loading").to_string(),
-            LyricsStatus::Retrying => t!("lyrics.retrying").to_string(),
-            LyricsStatus::Instrumental => t!("lyrics.instrumental").to_string(),
-            LyricsStatus::NotFound => t!("lyrics.not_found").to_string(),
-            LyricsStatus::Failed(e) => t!("lyrics.failed", error = e).to_string(),
-        }
+/// Source of the lyrics under the title, linked to its project. With a credit (Unison's terms
+/// ask for it next to the lyrics), also who submitted them.
+fn lyrics_source_line(ui: &mut egui::Ui, source: lyrics::LyricsSource, credit: Option<&lyrics::Credit>) {
+    let part = |ui: &mut egui::Ui, text: String, url: Option<&str>| {
+        let text = egui::RichText::new(text).small();
+        match url {
+            Some(url) => ui.hyperlink_to(text, url),
+            None => ui.label(text.weak()),
+        };
+    };
+    let Some(credit) = credit else {
+        part(ui, source.label().to_string(), source.url());
+        return;
+    };
+    part(ui, t!("lyrics.from_source", source = source.label()).to_string(), credit.url.as_deref().or(source.url()));
+    if let Some(name) = &credit.contributor {
+        part(ui, "·".to_string(), None);
+        part(ui, t!("lyrics.submitted_by", name = name).to_string(), credit.contributor_url.as_deref());
     }
 }
 
 enum TranslationNote {
-    /// target language code
-    AlreadyInTarget(String),
-    Fallback { provider: Option<translate::Provider>, reason: String },
+    /// the translation shown and the language asked for
+    Shown(translate::Origin, String),
     OffToSaveQuota,
 }
 
 impl TranslationNote {
-    fn text(&self) -> String {
+    fn text(&self, source: Option<lyrics::LyricsSource>) -> String {
+        use translate::Origin;
         match self {
-            TranslationNote::AlreadyInTarget(lang) => {
+            TranslationNote::Shown(Origin::AlreadyInTarget, lang) => {
                 t!("lyrics.already_in_target", lang = translate::language_name(lang)).to_string()
             }
-            TranslationNote::Fallback { provider, reason } => {
-                let provider = provider.map_or_else(|| t!("lyrics.other_provider"), |p| p.label().into());
-                t!("lyrics.translated_with", provider = provider, reason = reason).to_string()
+            TranslationNote::Shown(Origin::LyricsSource, _) => {
+                t!("lyrics.translation_from", source = source.map_or("", |s| s.label())).to_string()
+            }
+            TranslationNote::Shown(Origin::Saved, _) => t!("lyrics.translation_saved").to_string(),
+            TranslationNote::Shown(Origin::Provider { provider, fallback_reason: None }, _) => {
+                t!("lyrics.translation_from", source = provider.label()).to_string()
+            }
+            TranslationNote::Shown(Origin::Provider { provider, fallback_reason: Some(reason) }, _) => {
+                t!("lyrics.translated_with", provider = provider.label(), reason = reason).to_string()
             }
             TranslationNote::OffToSaveQuota => t!("lyrics.translation_off").to_string(),
         }
@@ -240,6 +275,9 @@ struct App {
     playlist_textures: HashMap<String, egui::TextureHandle>,
     cover_texture: Option<egui::TextureHandle>,
     cover_shown: Option<FileId>,
+    /// covers of the next track, downloaded ahead so they are there when it starts
+    next_covers: HashMap<(bool, FileId), Option<egui::TextureHandle>>,
+    next_covers_checked: std::time::Instant,
     /// no se guarda en `PlaylistRef.owner`: el username crudo hace falta intacto como clave de cache.
     owner_name: Option<Result<String, search::NameError>>,
     lyrics_visible: bool,
@@ -250,14 +288,25 @@ struct App {
     lyrics_needs_refresh: bool,
     lyrics_synced: bool,
     lyrics_source: Option<lyrics::LyricsSource>,
+    /// who to credit, for sources that ask for it
+    lyrics_credit: Option<lyrics::Credit>,
     lyrics_loading: bool,
-    /// el último intento falló por un error temporal: se ofrece reintentar.
-    lyrics_failed: bool,
+    /// lyrics are shown while better timed ones, or another source's, are looked for
+    lyrics_improving: bool,
+    /// number of the last search, see [`LyricsMsg`]
+    lyrics_search: u64,
+    /// what each source said, when none had lyrics
+    lyrics_miss: lyrics::Miss,
+    /// the next search was asked for with the retry button
+    lyrics_retry: bool,
     lyrics_tx: UiSender<LyricsMsg>,
     lyrics_rx: std::sync::mpsc::Receiver<LyricsMsg>,
     translations_visible: bool,
     translated_lines: Vec<String>,
-    translation_track_uri: Option<String>,
+    /// translations into several languages that came with the lyrics
+    source_translations: Vec<lyrics::SourceTranslation>,
+    /// number of the last request, to ignore answers to older ones
+    translation_request: u64,
     translation_status: Option<String>,
     translation_needs_refresh: bool,
     translation_loading: bool,
@@ -273,6 +322,13 @@ struct App {
     /// "auto", "en" or "es"
     ui_language: &'static str,
     karaoke_words: bool,
+    prefer_word_sync: bool,
+    /// see `settings::Settings::lyrics_context`
+    lyrics_context: u8,
+    lyrics_sources: settings_ui::SourcePrefs,
+    net: std::sync::Arc<net::Monitor>,
+    banner: connection::Banner,
+    was_offline: bool,
     /// portada anterior mientras se funde con la nueva (modo Animado)
     cover_large_prev: Option<egui::TextureHandle>,
     /// sube con cada portada nueva; `animate_value` lo persigue para el fundido
@@ -282,7 +338,7 @@ struct App {
     translate_lang: String,
     system_volume: SystemVolume,
     pronunciation_visible: bool,
-    pronunciation_lines: Vec<String>,
+    pronunciation_lines: Pronunciation,
     settings_ui: settings_ui::SettingsUi,
     last_resume_save: std::time::Instant,
     last_resume_saved: Option<resume::ResumeState>,
@@ -335,6 +391,8 @@ struct App {
     edit_tx: UiSender<playlist_edit::EditMsg>,
     edit_rx: std::sync::mpsc::Receiver<playlist_edit::EditMsg>,
     playlists_tx: UiSender<Vec<PlaylistRef>>,
+    track_loader: TrackLoader,
+    loaded_tracks_rx: std::sync::mpsc::Receiver<Vec<TrackRef>>,
     /// playlists created or removed here that a refresh may not reflect yet
     local_changes: Vec<(String, Option<PlaylistRef>)>,
 }
@@ -347,15 +405,50 @@ impl App {
         if self.loaded_playlist_uri.as_deref() == Some(uri.as_str()) && !stale {
             return;
         }
-        self.collection_stale = false;
-        self.tracks = self.rt.block_on(library::tracks(&self.session, &uri));
-        self.loaded_playlist_uri = Some(uri);
+        match self.rt.block_on(library::tracks(&self.session, &uri)) {
+            Some(tracks) => {
+                self.collection_stale = false;
+                self.tracks = tracks;
+                self.loaded_playlist_uri = Some(uri);
+                self.request_pending_tracks();
+            }
+            None => {
+                // not marked as loaded, so opening it again asks for it again
+                self.tracks = Vec::new();
+                self.loaded_playlist_uri = None;
+                self.toast = Some((t!("player.playlist_failed").to_string(), std::time::Instant::now()));
+            }
+        }
         self.tracks_label = playlist_display_name(&self.playlists[playlist_idx]).to_string();
         self.search_query.clear();
         self.search = None;
 
         let playlist = self.playlists[playlist_idx].clone();
         self.resolve_owner_name_for(&playlist);
+    }
+
+    /// Asks again, in the background, for the tracks that came without metadata.
+    fn request_pending_tracks(&self) {
+        let pending = self.tracks.iter().filter(|t| t.name.is_empty()).map(|t| t.uri.clone()).collect();
+        self.track_loader.request(pending, false);
+    }
+
+    fn drain_loaded_tracks(&mut self) {
+        while let Ok(loaded) = self.loaded_tracks_rx.try_recv() {
+            let mut loaded: HashMap<String, TrackRef> = loaded.into_iter().map(|t| (t.uri.clone(), t)).collect();
+            let mut changed = false;
+            for track in &mut self.tracks {
+                if track.name.is_empty() {
+                    if let Some(new) = loaded.get_mut(&track.uri) {
+                        *track = TrackRef { added_at: track.added_at.take(), ..new.clone() };
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.order_cache = None;
+            }
+        }
     }
 
     fn resolve_owner_name_for(&mut self, playlist: &PlaylistRef) {
@@ -517,6 +610,11 @@ impl App {
         };
         let artists = st.artists.clone();
         drop(st);
+        if self.lyrics_track_uri.as_ref() == Some(&uri) && self.lyrics.is_empty() && !self.lyrics_loading {
+            // they were looked for without knowing the title
+            self.lyrics_needs_refresh = true;
+            self.lyrics_retry = true;
+        }
         for t in self.tracks.iter_mut().filter(|t| t.uri == uri) {
             t.artist = artist.clone();
             t.artists = artists.clone();
@@ -594,7 +692,7 @@ impl App {
             return;
         }
 
-        if self.settings_ui.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.settings_ui.open && !self.settings_ui.dragging() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.settings_ui.open = false;
         }
 
@@ -719,9 +817,30 @@ impl App {
             return;
         }
         self.cover_shown = cover;
-        match cover {
-            Some(file_id) => self.fetch_cover(ctx, false, file_id),
-            None => self.cover_texture = None,
+        // never the previous track's while this one loads
+        self.cover_texture = cover.and_then(|id| self.next_covers.remove(&(false, id))).flatten();
+        if let Some(file_id) = cover.filter(|_| self.cover_texture.is_none()) {
+            self.fetch_cover(ctx, false, file_id);
+        }
+    }
+
+    /// Downloads the next track's covers ahead of time.
+    fn prepare_next_covers(&mut self, ctx: &egui::Context) {
+        if self.next_covers_checked.elapsed() < std::time::Duration::from_secs(2) || self.net.offline() {
+            return;
+        }
+        self.next_covers_checked = std::time::Instant::now();
+        let next = self.playback.upcoming().into_iter().next().map(|(_, track)| track);
+        let large = next.as_ref().and_then(|t| t.cover_large).filter(|_| self.now_playing_open);
+        let small = next.as_ref().and_then(|t| t.cover);
+        let wanted: Vec<(bool, FileId)> = small.map(|id| (false, id)).into_iter().chain(large.map(|id| (true, id))).collect();
+        self.next_covers.retain(|key, _| wanted.contains(key));
+        for key in wanted {
+            let shown = if key.0 { self.cover_large_shown } else { self.cover_shown };
+            if shown != Some(key.1) && !self.next_covers.contains_key(&key) {
+                self.next_covers.insert(key, None);
+                self.fetch_cover(ctx, key.0, key.1);
+            }
         }
     }
 
@@ -729,7 +848,7 @@ impl App {
     fn fetch_cover(&self, ctx: &egui::Context, large: bool, file_id: FileId) {
         let (session, tx, ctx) = (self.session.clone(), self.cover_tx.clone(), ctx.clone());
         self.rt.spawn(async move {
-            let result = cover::fetch_cover_rgba(&session, file_id).await.ok();
+            let result = cover::fetch_cover_rgba_retrying(&session, file_id).await;
             let _ = tx.send((large, file_id, result));
             ctx.request_repaint();
         });
@@ -737,43 +856,87 @@ impl App {
 
     fn drain_covers(&mut self, ctx: &egui::Context) {
         while let Ok((large, file_id, result)) = self.cover_rx.try_recv() {
-            let current = if large { self.cover_large_shown } else { self.cover_shown };
-            if current != Some(file_id) {
-                continue;
-            }
             let texture = result.map(|(rgba, w, h)| {
                 let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                 let (name, options) =
                     if large { ("cover_large", egui::TextureOptions::LINEAR) } else { ("cover", egui::TextureOptions::default()) };
                 ctx.load_texture(name, image, options)
             });
-            if !large {
+            let current = if large { self.cover_large_shown } else { self.cover_shown };
+            if current != Some(file_id) {
+                if let Some(next) = self.next_covers.get_mut(&(large, file_id)) {
+                    *next = texture;
+                }
+            } else if large {
+                self.set_cover_large(texture, None);
+            } else if texture.is_some() {
                 self.cover_texture = texture;
-                continue;
-            }
-            let prev = std::mem::replace(&mut self.cover_large_texture, texture);
-            if self.animations && prev.is_some() && self.cover_large_texture.is_some() {
-                self.cover_large_prev = prev;
-                self.cover_fade_gen += 1.0;
             }
         }
+    }
+
+    /// Shows `texture`, fading from `prev` or from the placeholder in Animated mode.
+    fn set_cover_large(&mut self, texture: Option<egui::TextureHandle>, prev: Option<egui::TextureHandle>) {
+        if texture.is_none() {
+            return;
+        }
+        self.cover_large_texture = texture;
+        if self.animations {
+            self.cover_large_prev = prev;
+            self.cover_fade_gen += 1.0;
+        }
+    }
+
+    /// The connection was lost or came back.
+    fn watch_connection(&mut self, ctx: &egui::Context) {
+        let (reconnecting, playing) = {
+            let st = self.playback.status.lock().unwrap();
+            (st.notice == Some(Notice::Reconnecting), st.playing)
+        };
+        if reconnecting {
+            self.net.suspect();
+        }
+        let was_offline = std::mem::replace(&mut self.was_offline, self.net.offline());
+        self.banner.update(ctx, self.was_offline || reconnecting);
+        if !was_offline || self.was_offline {
+            return;
+        }
+        if reconnecting && playing {
+            // try now instead of at the player's next attempt
+            self.playback.play();
+        }
+        if matches!(self.lyrics_status, Some(LyricsStatus::Offline | LyricsStatus::Failed)) {
+            self.lyrics_needs_refresh = true;
+            self.lyrics_retry = true;
+        }
+        // covers whose download gave up meanwhile
+        self.next_covers.clear();
+        if let Some(id) = self.cover_shown.filter(|_| self.cover_texture.is_none()) {
+            self.fetch_cover(ctx, false, id);
+        }
+        if let Some(id) = self.cover_large_shown.filter(|_| self.cover_large_texture.is_none()) {
+            self.fetch_cover(ctx, true, id);
+        }
+    }
+
+    fn current_track_meta(&self) -> Option<lyrics::TrackMeta> {
+        let st = self.playback.status.lock().unwrap();
+        Some(lyrics::TrackMeta {
+            uri: st.track_uri.clone()?,
+            title: st.title.clone().unwrap_or_default(),
+            artist: st.artists.first().cloned().or_else(|| st.artist.clone()).unwrap_or_default(),
+            album: st.album.clone().unwrap_or_default(),
+            duration: st.duration,
+            isrc: None,
+        })
     }
 
     fn update_lyrics(&mut self) {
         if !self.lyrics_visible {
             return;
         }
-        let (track_uri, meta) = {
-            let st = self.playback.status.lock().unwrap();
-            let meta = st.track_uri.clone().map(|uri| lyrics::TrackMeta {
-                uri,
-                title: st.title.clone().unwrap_or_default(),
-                artist: st.artists.first().cloned().or_else(|| st.artist.clone()).unwrap_or_default(),
-                album: st.album.clone().unwrap_or_default(),
-                duration: st.duration,
-            });
-            (st.track_uri.clone(), meta)
-        };
+        let meta = self.current_track_meta();
+        let track_uri = meta.as_ref().map(|m| m.uri.clone());
         let same = track_uri == self.lyrics_track_uri;
         if same && !self.lyrics_needs_refresh {
             return;
@@ -784,10 +947,16 @@ impl App {
         }
         self.lyrics_track_uri = track_uri;
         self.lyrics.clear();
-        self.pronunciation_lines.clear();
-        self.translated_lines.clear();
+        self.pronunciation_lines = Pronunciation::default();
+        self.source_translations.clear();
+        self.clear_translation();
         self.lyrics_source = None;
-        self.lyrics_failed = false;
+        self.lyrics_credit = None;
+        self.lyrics_improving = false;
+        // whatever is still being looked for is for another track
+        self.lyrics_search += 1;
+        self.lyrics_miss = lyrics::Miss::default();
+        let retry = std::mem::take(&mut self.lyrics_retry);
         let Some(meta) = meta else {
             self.lyrics_loading = false;
             self.lyrics_status = Some(LyricsStatus::NothingPlaying);
@@ -795,104 +964,140 @@ impl App {
         };
         self.lyrics_loading = true;
         self.lyrics_status = Some(LyricsStatus::Loading);
-        let (session, handle, tx) = (self.session.clone(), self.rt.handle().clone(), self.lyrics_tx.clone());
-        let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {
-            let uri = meta.uri.clone();
-            let on_retry = || tx.send(LyricsMsg::Retrying { uri: uri.clone() });
-            let result = handle.block_on(lyrics::fetch_lyrics(&session, &meta, &on_retry)).map(|l| {
-                let texts: Vec<String> = l.lines.iter().map(|line| line.text.clone()).collect();
-                let pronunciation = romanize::romanize_lines(&texts);
-                (l, pronunciation)
-            });
-            tx.send(LyricsMsg::Done { uri, result });
+        let options = lyrics::Search { retry, prefer_words: self.prefer_word_sync, sources: self.lyrics_sources.for_search() };
+        self.spawn_lyrics_search(move |session, net, rt, send| {
+            let early = |l| send(LyricsFound::lyrics(l, true));
+            match rt.block_on(lyrics::fetch_lyrics(session, net, &meta, &options, &early)) {
+                Ok(Some(l)) => LyricsFound::lyrics(l, false),
+                Ok(None) => LyricsFound::KeepCurrent,
+                Err(miss) => LyricsFound::Miss(miss),
+            }
         });
     }
 
-    /// Aplica lo que llegó del hilo de letras, si sigue siendo la pista mostrada.
+    /// Runs `search` in its own thread; it may send a first answer before the one it returns.
+    fn spawn_lyrics_search(
+        &mut self,
+        search: impl FnOnce(&librespot_core::session::Session, &net::Monitor, &tokio::runtime::Handle, &dyn Fn(LyricsFound)) -> LyricsFound + Send + 'static,
+    ) {
+        self.lyrics_search += 1;
+        let number = self.lyrics_search;
+        let (session, net, rt, tx) = (self.session.clone(), self.net.clone(), self.rt.handle().clone(), self.lyrics_tx.clone());
+        let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {
+            let send = |found| tx.send(LyricsMsg { search: number, found });
+            send(search(&session, &net, &rt, &send));
+        });
+    }
+
+    /// "Try another source": replaces the lyrics shown with the next source's, for good.
+    fn try_other_lyrics(&mut self) {
+        let (Some(current), Some(meta)) = (self.lyrics_source, self.current_track_meta()) else { return };
+        if self.lyrics_track_uri.as_ref() != Some(&meta.uri) {
+            return;
+        }
+        self.lyrics_improving = true;
+        let sources = self.lyrics_sources.for_search();
+        self.spawn_lyrics_search(move |session, net, rt, _| match rt.block_on(lyrics::fetch_other(session, net, &meta, current, &sources)) {
+            Ok(l) => LyricsFound::lyrics(l, false),
+            Err(miss) => LyricsFound::NoOther(miss),
+        });
+    }
+
+    /// Takes what came from the lyrics thread, if it is for the search in course.
     fn drain_lyrics(&mut self) {
         while let Ok(msg) = self.lyrics_rx.try_recv() {
-            match msg {
-                LyricsMsg::Retrying { uri } if self.lyrics_track_uri.as_deref() == Some(uri.as_str()) => {
-                    self.lyrics_status = Some(LyricsStatus::Retrying);
+            if self.lyrics_search != msg.search {
+                continue;
+            }
+            self.lyrics_loading = false;
+            self.lyrics_improving = matches!(msg.found, LyricsFound::Lyrics { more: true, .. });
+            match msg.found {
+                LyricsFound::Lyrics { lyrics: l, pronunciation, .. } => {
+                    self.lyrics_source = Some(l.source);
+                    self.lyrics_status = if l.instrumental {
+                        Some(LyricsStatus::Instrumental)
+                    } else if l.lines.is_empty() {
+                        Some(LyricsStatus::NotFound)
+                    } else {
+                        None
+                    };
+                    self.lyrics_synced = l.synced;
+                    self.lyrics_credit = l.credit;
+                    self.lyrics = l.lines;
+                    self.pronunciation_lines = pronunciation;
+                    self.source_translations = l.translations;
+                    self.clear_translation();
+                    self.translation_needs_refresh = true;
+                    self.translation_user_requested = false;
                 }
-                LyricsMsg::Done { uri, result } if self.lyrics_track_uri.as_deref() == Some(uri.as_str()) => {
-                    self.lyrics_loading = false;
-                    match result {
-                        Ok((l, _)) if l.instrumental => {
-                            self.lyrics_source = Some(l.source);
-                            self.lyrics_status = Some(LyricsStatus::Instrumental);
-                        }
-                        Ok((l, _)) if l.lines.is_empty() => {
-                            self.lyrics_source = Some(l.source);
-                            self.lyrics_status = Some(LyricsStatus::NotFound);
-                        }
-                        Ok((l, pronunciation)) => {
-                            self.lyrics_synced = l.synced;
-                            self.lyrics_source = Some(l.source);
-                            self.lyrics = l.lines;
-                            self.pronunciation_lines = pronunciation;
-                            self.lyrics_status = None;
-                            self.translation_needs_refresh = true;
-                            self.translation_user_requested = false;
-                            self.translation_note = None;
-                        }
-                        Err(lyrics::LyricsError::NotFound) => {
-                            self.lyrics_status = Some(LyricsStatus::NotFound);
-                        }
-                        Err(lyrics::LyricsError::Temporary(e)) => {
-                            self.lyrics_failed = true;
-                            self.lyrics_status = Some(LyricsStatus::Failed(e));
-                        }
-                    }
+                LyricsFound::KeepCurrent => {}
+                LyricsFound::NoOther(miss) => {
+                    let text = if miss.offline { t!("lyrics.offline") } else { t!("lyrics.no_other_source") };
+                    self.toast = Some((text.to_string(), std::time::Instant::now()));
                 }
-                _ => {}
+                LyricsFound::Miss(miss) => {
+                    self.lyrics_status = Some(if self.lyrics_sources.for_search().order.is_empty() {
+                        LyricsStatus::SourcesOff
+                    } else if miss.offline {
+                        LyricsStatus::Offline
+                    } else if miss.failed() {
+                        LyricsStatus::Failed
+                    } else {
+                        LyricsStatus::NotFound
+                    });
+                    self.lyrics_miss = if miss.offline { lyrics::Miss::default() } else { miss };
+                }
             }
         }
     }
 
-    /// Pide al hilo de traducción la letra actual en el idioma elegido. Bajo
-    /// demanda, un cambio de canción solo consulta la caché (gratis).
-    fn update_translation(&mut self) {
-        if !self.translations_visible || !self.translation_needs_refresh || self.lyrics.is_empty() {
-            return;
-        }
-        self.translation_needs_refresh = false;
+    /// Forgets the translation shown and the one being asked for.
+    fn clear_translation(&mut self) {
+        self.translation_request += 1;
+        self.translation_loading = false;
         self.translated_lines.clear();
         self.translation_status = None;
         self.translation_note = None;
+    }
+
+    /// Asks the translation thread for the current lyrics in the chosen language. On demand, a
+    /// track change only takes what is free: from the lyrics source, or saved.
+    fn update_translation(&mut self) {
+        // translating lyrics about to be replaced would spend quota twice
+        if !self.translations_visible || !self.translation_needs_refresh || self.lyrics.is_empty() || self.lyrics_improving {
+            return;
+        }
+        self.translation_needs_refresh = false;
+        self.clear_translation();
         let Some(uri) = self.lyrics_track_uri.clone() else {
             return;
         };
-        self.translation_track_uri = Some(uri.clone());
         self.translation_loading = true;
         let allow_api = self.translate_auto || self.translation_user_requested;
         let options = translate::Options { primary: self.translate_provider, fallback: self.translate_fallback };
         let lines: Vec<String> = self.lyrics.iter().map(|l| l.text.clone()).collect();
-        let (lang, tx) = (self.translate_lang.clone(), self.translation_tx.clone());
+        let from_source = self.source_translations.clone();
+        let (request, lang, tx) = (self.translation_request, self.translate_lang.clone(), self.translation_tx.clone());
         let _ = std::thread::Builder::new().name("translate".into()).spawn(move || {
             let result = if allow_api {
-                translate::translate_lyrics(&uri, &lang, &lines, options).map(Some)
+                translate::translate_lyrics(&uri, &lang, &lines, &from_source, options).map(Some)
             } else {
-                Ok(translate::cached_translation(&uri, &lang, &lines))
+                Ok(translate::free_translation(&uri, &lang, &lines, &from_source))
             };
-            tx.send(TranslationMsg { uri, lang, result });
+            tx.send(TranslationMsg { request, result });
         });
     }
 
-    /// Descarta traducciones de otra pista o de otro idioma.
+    /// Takes the translation, unless the track, its lyrics or the language changed meanwhile.
     fn drain_translation(&mut self) {
         while let Ok(msg) = self.translation_rx.try_recv() {
-            if self.lyrics_track_uri.as_deref() != Some(msg.uri.as_str()) || msg.lang != self.translate_lang {
+            if msg.request != self.translation_request {
                 continue;
             }
             self.translation_loading = false;
             match msg.result {
                 Ok(Some(t)) => {
-                    self.translation_note = if t.already_in_target {
-                        Some(TranslationNote::AlreadyInTarget(self.translate_lang.clone()))
-                    } else {
-                        t.fallback_reason.map(|reason| TranslationNote::Fallback { provider: t.provider, reason })
-                    };
+                    self.translation_note = Some(TranslationNote::Shown(t.origin, self.translate_lang.clone()));
                     self.translated_lines = t.lines;
                 }
                 Ok(None) => {
@@ -904,37 +1109,53 @@ impl App {
         }
     }
 
-    /// Pronunciación y traducción de la línea `idx`, debajo de ella.
+    /// Pronunciation and translation of line `idx`, when they add something.
     fn lyric_extras(&self, ui: &mut egui::Ui, idx: usize, size: f32) {
-        if self.pronunciation_visible {
-            if let Some(pron) = self.pronunciation_lines.get(idx).filter(|t| !t.is_empty()) {
-                ui.label(egui::RichText::new(pron).size(size).weak());
-            }
+        let original = &self.lyrics[idx].text;
+        let extra = |shown: bool, lines: &'_ [String]| lines.get(idx).filter(|_| shown).and_then(|t| lyrics::shown_extra(original, t)).map(str::to_string);
+        if let Some(text) = extra(self.pronunciation_visible, &self.pronunciation_lines.lines) {
+            ui.label(egui::RichText::new(text).size(size).weak());
         }
-        if self.translations_visible {
-            if let Some(translated) = self.translated_lines.get(idx).filter(|t| !t.is_empty()) {
-                ui.label(egui::RichText::new(translated).size(size).weak().italics());
-            }
+        if let Some(text) = extra(self.translations_visible, &self.translated_lines) {
+            ui.label(egui::RichText::new(text).size(size).weak().italics());
         }
     }
 
-    /// Letra sincronizada: la línea actual resaltada, con la anterior y la siguiente.
+    /// Lines on each side of the current one.
+    fn context_lines(&self) -> usize {
+        match self.lyrics_context {
+            0 if self.translations_visible || self.pronunciation_visible => 1,
+            0 if self.animations => lyrics_anim::DEFAULT_CONTEXT,
+            0 => 1,
+            lines => lines as usize,
+        }
+    }
+
+    /// Synced lyrics in Fast mode: the current line highlighted, with some on each side.
     fn lyrics_synced_view(&self, ui: &mut egui::Ui, footer_height: f32) {
         let position = self.playback.status.lock().unwrap().live_position();
         let current = self.lyrics.iter().rposition(|l| l.start <= position);
-        let range = lyrics::synced_range(self.lyrics.len(), current);
-        let (start, end) = (range.start, range.end);
 
         let extra_rows = self.translations_visible as u32 + self.pronunciation_visible as u32;
         let per_line = 56.0 + 20.0 * extra_rows as f32;
-        let block_height = per_line * (end - start).max(1) as f32;
-        let free_space = (ui.available_height() - footer_height - block_height).max(0.0);
-        ui.add_space(free_space / 2.0);
+        let height = (ui.available_height() - footer_height).max(0.0);
+        // as many as asked for, but only what fits
+        let fitting = ((height / per_line - 1.0) / 2.0).max(1.0) as usize;
+        let range = lyrics::synced_range(self.lyrics.len(), current, self.context_lines().min(fitting));
+        let (start, end) = (range.start, range.end);
+        let block_height: f32 = self.lyrics[start..end].iter().map(|l| if l.text.is_empty() { 34.0 } else { per_line }).sum();
+        ui.add_space((height - block_height).max(0.0) / 2.0);
         ui.vertical_centered(|ui| {
             for (i, line) in self.lyrics[start..end].iter().enumerate() {
                 let idx = start + i;
                 let is_current = Some(idx) == current;
-                let text = if line.text.is_empty() { "♪" } else { line.text.as_str() };
+                if line.text.is_empty() {
+                    let pause = egui::RichText::new("♪").size(16.0);
+                    ui.label(if is_current { pause.color(theme::accent_color()) } else { pause.weak() });
+                    ui.add_space(12.0);
+                    continue;
+                }
+                let text = line.text.as_str();
                 let progress = line.progress(position).filter(|_| is_current && self.karaoke_words);
                 if let Some(p) = progress {
                     let font = egui::FontId::proportional(32.0);
@@ -962,16 +1183,18 @@ impl App {
         let rect = egui::Rect::from_min_max(area.min, egui::pos2(area.max.x, bottom));
         let view = lyrics_anim::View {
             lines: &self.lyrics,
-            pronunciation: self.pronunciation_visible.then_some(self.pronunciation_lines.as_slice()),
+            pronunciation: self.pronunciation_visible.then_some(self.pronunciation_lines.lines.as_slice()),
             translation: self.translations_visible.then_some(self.translated_lines.as_slice()),
             karaoke: self.karaoke_words,
-            track: self.lyrics_track_uri.as_deref(),
+            // other lyrics for the same track also start on their line
+            track: (self.lyrics_track_uri.as_deref(), self.lyrics_source),
             accent: theme::accent_color(),
+            context: self.context_lines(),
         };
         view.show(ui, rect, position, playing);
     }
 
-    /// Letra sin sincronizar: completa, con scroll y sin línea actual.
+    /// Plain lyrics: complete, scrolled by hand, without a current line.
     fn lyrics_unsynced_view(&self, ui: &mut egui::Ui, footer_height: f32) {
         egui::ScrollArea::vertical()
             .max_height((ui.available_height() - footer_height).max(0.0))
@@ -979,8 +1202,11 @@ impl App {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     for (idx, line) in self.lyrics.iter().enumerate() {
-                        let text = if line.text.is_empty() { "♪" } else { line.text.as_str() };
-                        ui.label(egui::RichText::new(text).size(22.0));
+                        if line.text.is_empty() {
+                            ui.label(egui::RichText::new("♪").size(14.0).weak());
+                        } else {
+                            ui.label(egui::RichText::new(&line.text).size(22.0));
+                        }
                         self.lyric_extras(ui, idx, 16.0);
                         ui.add_space(10.0);
                     }
@@ -989,6 +1215,7 @@ impl App {
     }
 
     fn current_settings(&self) -> settings::Settings {
+        let (lyrics_sources, lyrics_sources_off) = lyrics::choices_to_settings(&self.lyrics_sources.choices);
         settings::Settings {
             translate_lang: self.translate_lang.clone(),
             translations_visible: self.translations_visible,
@@ -1007,6 +1234,11 @@ impl App {
             animations: self.animations,
             ui_language: self.ui_language.to_string(),
             karaoke_words: self.karaoke_words,
+            prefer_word_sync: self.prefer_word_sync,
+            lyrics_context: self.lyrics_context,
+            lyrics_sources,
+            lyrics_sources_off,
+            lyricsplus_url: self.lyrics_sources.lyricsplus_url.clone(),
             playlist_sort: self.sidebar.sort.as_setting().to_string(),
             playlists_compact: self.sidebar.compact,
         }
@@ -1073,6 +1305,8 @@ impl App {
             animations: self.animations,
             ui_language: self.ui_language,
             karaoke_words: self.karaoke_words,
+            prefer_word_sync: self.prefer_word_sync,
+            lyrics_context: self.lyrics_context,
         }
     }
 
@@ -1082,6 +1316,8 @@ impl App {
             self.translate_provider = prefs.translate_provider;
             self.translate_fallback = prefs.translate_fallback;
             self.karaoke_words = prefs.karaoke_words;
+            self.prefer_word_sync = prefs.prefer_word_sync;
+            self.lyrics_context = prefs.lyrics_context;
             if prefs.animations != self.animations {
                 self.animations = prefs.animations;
                 apply_animation_mode(ctx, self.animations);
@@ -1090,6 +1326,18 @@ impl App {
                 self.ui_language = prefs.ui_language;
                 settings::apply_ui_language(self.ui_language);
                 ctx.request_repaint();
+            }
+            self.save_settings();
+        }
+        if let Some(sources) = settings.new_sources {
+            let old = std::mem::replace(&mut self.lyrics_sources, sources);
+            let new = &self.lyrics_sources;
+            let was_on = |s| old.choices.iter().any(|c| c.source == s && c.enabled);
+            let moved = |s| s == lyrics::LyricsSource::LyricsPlus && old.lyricsplus_url != new.lyricsplus_url;
+            for choice in new.choices.iter().filter(|c| c.enabled && (!was_on(c.source) || moved(c.source))) {
+                lyrics::forget_answers(choice.source);
+                // looks again if there are no lyrics for the current track
+                self.lyrics_needs_refresh = true;
             }
             self.save_settings();
         }
@@ -1136,7 +1384,7 @@ impl App {
                     ui.set_opacity(shown);
                     ui.add_space((1.0 - shown) * anim::PAGE_SLIDE);
                 }
-                self.settings_ui.page(ui, ui_scale, prefs)
+                self.settings_ui.page(ui, ui_scale, prefs, &self.lyrics_sources)
             })
             .inner;
         self.apply_settings_outcome(ctx, outcome);
@@ -1163,9 +1411,13 @@ impl App {
             return;
         }
         self.cover_large_shown = cover;
+        let ready = cover.and_then(|id| self.next_covers.remove(&(true, id))).flatten();
+        let prev = self.cover_large_texture.take();
+        self.cover_large_prev = None;
         match cover {
+            Some(_) if ready.is_some() => self.set_cover_large(ready, prev),
             Some(file_id) => self.fetch_cover(ctx, true, file_id),
-            None => self.cover_large_texture = None,
+            None => {}
         }
     }
 
@@ -1257,7 +1509,11 @@ impl App {
             if fade >= 1.0 {
                 self.cover_large_prev = None;
             }
-            if let Some(texture) = self.cover_large_texture.as_ref().or(self.cover_texture.as_ref()) {
+            let texture = self.cover_large_texture.as_ref().or(self.cover_texture.as_ref());
+            if texture.is_none() || (fade < 1.0 && self.cover_large_prev.is_none()) {
+                cover_placeholder(ui, rect, theme::rounding(), side / 4.0);
+            }
+            if let Some(texture) = texture {
                 let shadow = egui::Shadow {
                     offset: egui::vec2(0.0, 6.0),
                     blur: 18.0,
@@ -1273,21 +1529,15 @@ impl App {
                     .rounding(theme::rounding())
                     .tint(egui::Color32::WHITE.gamma_multiply(fade))
                     .paint_at(ui, rect);
-            } else {
-                ui.painter().rect_filled(rect, theme::rounding(), ui.visuals().faint_bg_color);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "♪",
-                    egui::FontId::proportional(side / 4.0),
-                    ui.visuals().weak_text_color(),
-                );
             }
         }
         {
             ui.add_space(14.0);
             let text = ui.visuals().text_color();
-            ui.label(egui::RichText::new(title).size(20.0).color(text));
+            ui.label(egui::RichText::new(shown_title(&title)).size(20.0).color(text));
+            if let Some(notice) = st.notice.and_then(notice_text) {
+                ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
+            }
             if !st.artists.is_empty() {
                 ui.add_space(2.0);
                 if let Some(target) =
@@ -1385,7 +1635,7 @@ impl App {
         let text_width = (text_right - text_left).max(10.0);
 
         let title_color = if hovered { theme::accent_color() } else { visuals.text_color() };
-        let title = egui::WidgetText::from(egui::RichText::new(&track.title))
+        let title = egui::WidgetText::from(egui::RichText::new(shown_title(&track.title)))
             .into_galley(ui, Some(egui::TextWrapMode::Truncate), text_width, egui::TextStyle::Body);
         let artist_h = ui.text_style_height(&egui::TextStyle::Small);
         let block_h = title.size().y + 2.0 + artist_h;
@@ -1425,7 +1675,7 @@ impl App {
         let tx = self.thumb_tx.clone();
         let ctx = ctx.clone();
         self.rt.spawn(async move {
-            let result = cover::fetch_cover_rgba(&session, file_id).await.ok();
+            let result = cover::fetch_cover_rgba_retrying(&session, file_id).await;
             let _ = tx.send((file_id, result));
             ctx.request_repaint();
         });
@@ -1513,8 +1763,9 @@ impl App {
                 if !new_rev.is_empty() && old_rev != new_rev {
                     let (session, tx, uri) = (self.session.clone(), self.reload_tx.clone(), loaded.clone());
                     self.rt.spawn(async move {
-                        let tracks = library::tracks(&session, &uri).await;
-                        tx.send((uri, tracks));
+                        if let Some(tracks) = library::tracks(&session, &uri).await {
+                            tx.send((uri, tracks));
+                        }
                     });
                 }
             }
@@ -1546,6 +1797,7 @@ impl App {
             .and_then(|row| self.visible_order().get(row).copied())
             .map(|i| self.tracks[i].uri.clone());
         self.tracks = tracks;
+        self.request_pending_tracks();
         self.order_cache = None;
         if let Some(top_uri) = top_uri {
             let order = self.visible_order();
@@ -1615,6 +1867,9 @@ impl App {
             self.note_playlist_played(&uri);
         }
         let tracks: Vec<QueueTrack> = order.iter().map(|&i| queue_track_from_ref(&self.tracks[i])).collect();
+        // what is about to play goes first
+        let soon = tracks.iter().skip(display_pos).take(30).filter(|t| t.title.is_empty());
+        self.track_loader.request(soon.map(|t| t.uri.clone()).collect(), true);
         let source = QueueSource { playlist: self.queue_playlist_uri.as_deref(), free_start };
         self.playback.load_queue_from(&tracks, display_pos, source);
     }
@@ -1633,9 +1888,11 @@ impl eframe::App for App {
         let polled = self.settings_ui.poll(ctx);
         self.apply_settings_outcome(ctx, polled);
 
+        self.watch_connection(ctx);
         self.update_cover(ctx);
         self.update_cover_large(ctx);
         self.drain_covers(ctx);
+        self.prepare_next_covers(ctx);
         self.update_lyrics();
         self.drain_lyrics();
         self.update_translation();
@@ -1647,6 +1904,7 @@ impl eframe::App for App {
         self.drain_playlists(ctx);
         self.drain_edits(ctx);
         self.drain_reload();
+        self.drain_loaded_tracks();
         self.sync_backfilled_artists();
         self.show_toast(ctx);
         self.playlist_dialog_window(ctx);
@@ -1696,8 +1954,12 @@ impl eframe::App for App {
             ui.add_space(8.0);
 
             // 3 columnas (la tercera vacía) para centrar de verdad; otro elemento interactivo en esta fila infla la altura del panel y aplasta playlists/tracks.
-            let title = st.title.clone().unwrap_or_default();
-            let artist = st.artist.clone().unwrap_or_default();
+            let title = st.title.as_deref().map(shown_title).unwrap_or_default();
+            let warn = ui.visuals().warn_fg_color;
+            let subtitle = match st.notice.and_then(notice_text) {
+                Some(notice) => egui::RichText::new(notice).color(warn).small(),
+                None => egui::RichText::new(st.artist.clone().unwrap_or_default()).weak().small(),
+            };
             ui.columns(3, |columns| {
                 columns[0].horizontal(|ui| {
                     if let Some(texture) = &self.cover_texture {
@@ -1706,6 +1968,9 @@ impl eframe::App for App {
                                 .max_size(egui::vec2(40.0, 40.0))
                                 .rounding(theme::rounding() * 0.6),
                         );
+                    } else if st.track_uri.is_some() {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                        cover_placeholder(ui, rect, theme::rounding() * 0.6, 18.0);
                     }
                     // alto fijo: un alto sin acotar en este panel autoajustable ya rompió el layout.
                     let text_w = (ui.available_width() - 84.0).max(40.0);
@@ -1713,7 +1978,7 @@ impl eframe::App for App {
                         ui.vertical(|ui| {
                             ui.add_space(2.0);
                             ui.add(egui::Label::new(title).truncate());
-                            ui.add(egui::Label::new(egui::RichText::new(artist).weak().small()).truncate());
+                            ui.add(egui::Label::new(subtitle).truncate());
                         });
                     });
                     if let Some(uri) = st.track_uri.as_deref() {
@@ -1843,6 +2108,9 @@ impl eframe::App for App {
         self.playlists_overlay(ctx, region);
 
         let settings_open = self.settings_ui.open;
+        if settings_open || self.lyrics_visible {
+            self.banner.show(ctx, self.animations);
+        }
         self.settings_page(ctx);
         if settings_open {
             return;
@@ -1860,33 +2128,49 @@ impl eframe::App for App {
                         self.playlists_overlay = !self.playlists_overlay;
                     }
                     ui.add_space(6.0);
-                    ui.heading(title.unwrap_or_else(|| t!("lyrics.title").to_string()));
+                    ui.heading(title.map_or_else(|| t!("lyrics.title").to_string(), |t| shown_title(&t).into_owned()));
                 });
                 if let Some(source) = self.lyrics_source {
-                    ui.label(egui::RichText::new(source.label()).small().weak());
+                    let improving = self.lyrics_improving;
+                    let mut other = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        lyrics_source_line(ui, source, self.lyrics_credit.as_ref());
+                        ui.add_space(8.0);
+                        let label = if improving { t!("lyrics.searching_other") } else { t!("lyrics.other_source") };
+                        let button = egui::Button::new(egui::RichText::new(label).small());
+                        other = ui.add_enabled(!improving, button).on_hover_text(t!("lyrics.other_source_tooltip")).clicked();
+                    });
+                    if other {
+                        self.try_other_lyrics();
+                    }
                 }
                 ui.add_space(8.0);
 
                 // no lines yet (e.g. the panel was just opened, before `update_lyrics` ran): show a status, never the views
-                let status = match &self.lyrics_status {
-                    Some(status) => Some(status),
-                    None if self.lyrics.is_empty() => Some(&LyricsStatus::Loading),
-                    None => None,
-                };
+                let status = self.lyrics_status.or(self.lyrics.is_empty().then_some(LyricsStatus::Loading));
                 if let Some(status) = status {
-                    ui.label(egui::RichText::new(status.text()).weak());
-                    if self.lyrics_failed && ui.button(t!("common.retry")).clicked() {
-                        self.lyrics_failed = false;
+                    if lyrics_status::show(ui, status, &self.lyrics_miss) {
+                        self.lyrics_retry = true;
                         self.lyrics_needs_refresh = true;
                     }
                     return;
                 }
-                if let Some(msg) = &self.translation_status {
-                    ui.label(egui::RichText::new(t!("lyrics.translation_error", error = msg)).weak().small());
+                let translation = if let Some(msg) = &self.translation_status {
+                    Some(t!("lyrics.translation_error", error = msg).to_string())
                 } else if self.translations_visible && self.translation_loading {
-                    ui.label(egui::RichText::new(t!("lyrics.translating")).weak().small());
-                } else if let Some(note) = &self.translation_note {
-                    ui.label(egui::RichText::new(note.text()).weak().small());
+                    Some(t!("lyrics.translating").to_string())
+                } else {
+                    // once hidden, only what explains why it was turned off
+                    let relevant = |note: &&TranslationNote| self.translations_visible || matches!(note, TranslationNote::OffToSaveQuota);
+                    self.translation_note.as_ref().filter(relevant).map(|note| note.text(self.lyrics_source))
+                };
+                let pronunciation = self.lyrics_source
+                    .filter(|_| self.pronunciation_visible && self.pronunciation_lines.from_source)
+                    .map(|source| t!("lyrics.pronunciation_from", source = source.label()).to_string());
+                let notes: Vec<String> = translation.into_iter().chain(pronunciation).collect();
+                if !notes.is_empty() {
+                    ui.label(egui::RichText::new(notes.join(" · ")).weak().small());
                 }
 
                 let footer_height = 70.0;
@@ -1960,6 +2244,7 @@ impl eframe::App for App {
         }
 
         self.playlists_sidebar(ctx);
+        self.banner.show(ctx, self.animations);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if !self.nav.is_empty() {
@@ -2064,9 +2349,14 @@ impl eframe::App for App {
 
                         let (_, r) = row.col(|ui| {
                             if show_artist {
-                                ui.add(egui::Label::new(&t.name).truncate());
+                                ui.add(egui::Label::new(shown_title(&t.name)).truncate());
                             } else {
-                                ui.add(egui::Label::new(format!("{} — {}", t.name, t.artist)).truncate());
+                                let text = if t.artist.is_empty() {
+                                    shown_title(&t.name).into_owned()
+                                } else {
+                                    format!("{} — {}", t.name, t.artist)
+                                };
+                                ui.add(egui::Label::new(text).truncate());
                             }
                         });
                         cells.push(r);
@@ -2175,6 +2465,21 @@ fn build_app(ctx: &egui::Context) -> App {
     mpris::spawn(playback.clone(), session.clone());
     rt.spawn(library::backfill_artists_loop(session.clone(), playback.clone()));
 
+    let (loaded_tracks_tx, loaded_tracks_rx) = std::sync::mpsc::channel();
+    let loaded_tracks_tx = UiSender::new(loaded_tracks_tx, ctx);
+    let track_loader = {
+        let _guard = rt.enter();
+        TrackLoader::spawn(session.clone(), playback.clone(), move |tracks| {
+            loaded_tracks_tx.send(tracks);
+        })
+    };
+
+    let net = net::Monitor::new({
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    rt.spawn(net.clone().run());
+
     let (action_tx, action_rx) = std::sync::mpsc::channel();
     let action_tx = UiSender::new(action_tx, ctx);
     let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
@@ -2208,6 +2513,8 @@ fn build_app(ctx: &egui::Context) -> App {
         playlist_textures: HashMap::new(),
         cover_texture: None,
         cover_shown: None,
+        next_covers: HashMap::new(),
+        next_covers_checked: std::time::Instant::now(),
         owner_name: None,
         lyrics_visible: false,
         lyrics: Vec::new(),
@@ -2216,13 +2523,18 @@ fn build_app(ctx: &egui::Context) -> App {
         lyrics_needs_refresh: false,
         lyrics_synced: true,
         lyrics_source: None,
+        lyrics_credit: None,
         lyrics_loading: false,
-        lyrics_failed: false,
+        lyrics_improving: false,
+        lyrics_search: 0,
+        lyrics_miss: lyrics::Miss::default(),
+        lyrics_retry: false,
         lyrics_tx,
         lyrics_rx,
         translations_visible: saved_settings.translations_visible,
         translated_lines: Vec::new(),
-        translation_track_uri: None,
+        source_translations: Vec::new(),
+        translation_request: 0,
         translation_status: None,
         translation_needs_refresh: false,
         translation_loading: false,
@@ -2234,6 +2546,15 @@ fn build_app(ctx: &egui::Context) -> App {
         animations: saved_settings.animations,
         ui_language: settings_ui::ui_language_option(&saved_settings.ui_language),
         karaoke_words: saved_settings.karaoke_words,
+        prefer_word_sync: saved_settings.prefer_word_sync,
+        lyrics_context: saved_settings.lyrics_context.min(settings_ui::MAX_LYRICS_CONTEXT),
+        lyrics_sources: settings_ui::SourcePrefs {
+            choices: lyrics::choices_from_settings(&saved_settings.lyrics_sources, &saved_settings.lyrics_sources_off),
+            lyricsplus_url: saved_settings.lyricsplus_url.clone(),
+        },
+        net,
+        banner: connection::Banner::default(),
+        was_offline: false,
         cover_large_prev: None,
         cover_fade_gen: 0.0,
         translation_tx,
@@ -2241,7 +2562,7 @@ fn build_app(ctx: &egui::Context) -> App {
         translate_lang: saved_settings.translate_lang.clone(),
         system_volume: SystemVolume::spawn("psst-egui"),
         pronunciation_visible: saved_settings.pronunciation_visible,
-        pronunciation_lines: Vec::new(),
+        pronunciation_lines: Pronunciation::default(),
         settings_ui: settings_ui::SettingsUi::new(),
         last_resume_save: std::time::Instant::now(),
         last_resume_saved: None,
@@ -2290,6 +2611,8 @@ fn build_app(ctx: &egui::Context) -> App {
         edit_rx,
         playlists_tx: playlists_tx.clone(),
         local_changes: Vec::new(),
+        track_loader,
+        loaded_tracks_rx,
     };
 
     let repaint = {
@@ -2304,7 +2627,9 @@ fn build_app(ctx: &egui::Context) -> App {
         app.pending_volume = Some(volume);
     }
 
-    let resumed = resume::load().is_some_and(|state| {
+    // for testing: starts without opening a playlist or restoring the queue
+    let idle = std::env::var_os("PSST_NO_RESUME").is_some();
+    let resumed = !idle && resume::load().is_some_and(|state| {
         let Some(playlist_idx) = app.playlists.iter().position(|p| p.uri == state.playlist_uri) else {
             return false;
         };
@@ -2355,11 +2680,12 @@ fn build_app(ctx: &egui::Context) -> App {
     let last_idx = saved_settings
         .last_playlist_uri
         .as_deref()
+        .filter(|_| !idle)
         .and_then(|uri| app.playlists.iter().position(|p| p.uri == uri));
     if let Some(idx) = last_idx {
         app.selected_playlist = Some(idx);
         app.load_tracks(idx);
-    } else if !resumed && !app.playlists.is_empty() {
+    } else if !idle && !resumed && !app.playlists.is_empty() {
         app.selected_playlist = Some(0);
         app.load_tracks(0);
     }
@@ -2496,22 +2822,32 @@ fn refresh_playlists(
                 return;
             }
         }
-        eprintln!("playlists: refresh failed; keeping the previous list");
+        log::warn!("playlists: refresh failed; keeping the previous list");
     });
 }
 
 fn queue_track_from_ref(t: &TrackRef) -> QueueTrack {
-    QueueTrack {
-        uri: t.uri.clone(),
-        title: t.name.clone(),
-        artists: t.artists.clone(),
-        artist_uris: t.artist_uris.clone(),
-        duration: t.duration,
-        album: t.album.clone(),
-        year: t.year,
-        cover: t.cover,
-        cover_large: t.cover_large,
+    QueueTrack::from(t)
+}
+
+/// Title of a track, or "loading…" until its metadata arrives.
+fn shown_title(title: &str) -> std::borrow::Cow<'_, str> {
+    if title.is_empty() { t!("player.loading_track") } else { title.into() }
+}
+
+/// The connection has its own place, see [`connection::Banner`].
+fn notice_text(notice: Notice) -> Option<String> {
+    match notice {
+        Notice::Reconnecting => None,
+        Notice::AudioOutput => Some(t!("player.audio_output").to_string()),
+        Notice::Unplayable => Some(t!("player.unplayable").to_string()),
     }
+}
+
+/// For a track without a cover, or until it arrives.
+fn cover_placeholder(ui: &egui::Ui, rect: egui::Rect, rounding: egui::Rounding, note: f32) {
+    ui.painter().rect_filled(rect, rounding, ui.visuals().faint_bg_color);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "♪", egui::FontId::proportional(note), ui.visuals().weak_text_color());
 }
 
 fn track_ref_from_hit(h: &search::TrackHit) -> TrackRef {
@@ -2785,13 +3121,18 @@ impl eframe::App for Shell {
 }
 
 fn main() -> eframe::Result<()> {
-    env_logger::init();
-
     // `_lock` y no `_`: con `_` el lock se soltaría al final de esta expresión.
     let Some(_instance_lock) = acquire_single_instance_lock() else {
         eprintln!("psst-egui is already running; not starting a second instance.");
         std::process::exit(0);
     };
+
+    let console = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("error,psst_backend=info,psst_egui=info"),
+    )
+    .build();
+    let level = console.filter();
+    psst_backend::logfile::init(Box::new(console), level, env!("CARGO_PKG_VERSION"));
 
     // antes de `Playback::connect` y de crear otros hilos: mutar el entorno es `unsafe`.
     unsafe {

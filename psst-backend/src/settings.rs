@@ -28,6 +28,16 @@ pub struct Settings {
     pub ui_language: String,
     /// karaoke-style highlight of the word being sung in synced lyrics
     pub karaoke_words: bool,
+    /// keep looking for lyrics timed by word when the first ones found are only timed by line
+    pub prefer_word_sync: bool,
+    /// lyric lines on each side of the current one; 0 = automatic
+    pub lyrics_context: u8,
+    /// every lyrics source, in the user's order (see `lyrics::choices_from_settings`)
+    pub lyrics_sources: Vec<String>,
+    /// the ones turned off
+    pub lyrics_sources_off: Vec<String>,
+    /// base URL of another LyricsPlus instance
+    pub lyricsplus_url: Option<String>,
     /// sidebar order: "spotify", "recent" or "custom" (see `playlist_order::SortMode`)
     pub playlist_sort: String,
     /// sidebar shows only the covers
@@ -93,6 +103,11 @@ impl Default for Settings {
             animations: false,
             ui_language: "auto".to_string(),
             karaoke_words: true,
+            prefer_word_sync: true,
+            lyrics_context: 0,
+            lyrics_sources: Vec::new(),
+            lyrics_sources_off: Vec::new(),
+            lyricsplus_url: None,
             playlist_sort: "recent".to_string(),
             playlists_compact: false,
         }

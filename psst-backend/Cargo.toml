@@ -11,7 +11,13 @@ rand = "0.9.1"
 
 reqwest = { version = "0.11", features = ["blocking", "json"] }
 base64 = "0.22"
+# lyrics: TTML and KuGou's KRC; both already in the tree
+roxmltree = "0.19"
+flate2 = "1"
 open = "5.3.2"
+# log file; both already in the tree
+log = { version = "0.4", features = ["std"] }
+libc = "0.2"
 
 librespot-core = "=0.7.1"
 librespot-metadata = "=0.7.1"
@@ -39,4 +45,6 @@ rust-i18n = "3"
 oauth2 = "4.4.2"
 
 [dev-dependencies]
+# paused clock and a local silent server, for the lyrics timeouts
+tokio = { version = "1", features = ["test-util", "net"] }
 serde_yaml = "0.9"

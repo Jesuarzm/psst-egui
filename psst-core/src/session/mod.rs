@@ -9,13 +9,14 @@ use std::{
     io,
     net::{Shutdown, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
@@ -34,6 +35,18 @@ use self::{
     mercury::{MercuryDispatcher, MercuryRequest, MercuryResponse},
 };
 
+/// How long a request may wait for its answer.  A dead TCP connection (suspended
+/// computer, changed network) gives no error by itself, so without this limit the
+/// caller would wait forever.
+#[cfg(not(test))]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// The server pings about once a minute; silence for longer than this means that the
+/// connection is gone.
+const MAX_SILENCE: Duration = Duration::from_secs(180);
+
 /// Configuration values needed to open the session connection.
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -50,7 +63,10 @@ pub struct SessionConfig {
 pub struct SessionService {
     connected: Arc<Mutex<Option<SessionWorker>>>,
     config: Arc<Mutex<Option<SessionConfig>>>,
+    connector: Arc<Connector>,
 }
+
+type Connector = dyn Fn(SessionConfig) -> Result<SessionConnection, Error> + Send + Sync;
 
 impl SessionService {
     /// Create a new session service without any configuration.  To open a
@@ -59,6 +75,7 @@ impl SessionService {
         Self {
             connected: Arc::default(),
             config: Arc::default(),
+            connector: Arc::new(SessionConnection::open),
         }
     }
 
@@ -67,6 +84,7 @@ impl SessionService {
         Self {
             connected: Arc::default(),
             config: Arc::new(Mutex::new(Some(config))),
+            connector: Arc::new(SessionConnection::open),
         }
     }
 
@@ -94,13 +112,23 @@ impl SessionService {
         let is_connected_and_not_terminated =
             matches!(connected.as_ref(), Some(worker) if !worker.has_terminated());
         if !is_connected_and_not_terminated {
-            let connection = SessionConnection::open(
-                self.config
-                    .lock()
-                    .as_ref()
-                    .ok_or(Error::SessionDisconnected)?
-                    .clone(),
-            )?;
+            let lost = connected.take();
+            if let Some(worker) = &lost {
+                log::warn!("audio session: connection lost, reconnecting");
+                worker.handle().request_shutdown();
+            }
+            let config = self
+                .config
+                .lock()
+                .as_ref()
+                .ok_or(Error::SessionDisconnected)?
+                .clone();
+            let connection = (self.connector)(config)
+                .inspect_err(|err| log::warn!("audio session: could not connect: {err}"))?;
+            log::info!(
+                "audio session: {}",
+                if lost.is_some() { "reconnected" } else { "connected" }
+            );
             // el AP resuelve el username real (canonical_username) durante el
             // handshake; sin esto login_creds.username se queda en None con
             // login por access_token y Login5::get_access_token revienta
@@ -157,10 +185,35 @@ pub struct SessionWorker {
     encoding_thread: JoinHandle<()>,
     dispatching_thread: JoinHandle<()>,
     terminated: Arc<AtomicBool>,
+    last_message: Arc<LastMessage>,
+}
+
+/// When the server was last heard, in wall-clock time, so that the time the computer
+/// spends suspended counts.
+struct LastMessage(AtomicU64);
+
+impl LastMessage {
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs())
+    }
+
+    fn touch(&self) {
+        self.0.store(Self::now(), Ordering::Relaxed);
+    }
+
+    fn is_stale(&self) -> bool {
+        Self::now().saturating_sub(self.0.load(Ordering::Relaxed)) > MAX_SILENCE.as_secs()
+    }
 }
 
 impl SessionWorker {
     pub fn run(transport: Transport) -> Self {
+        if let Err(err) = transport.stream.set_read_timeout(Some(MAX_SILENCE)) {
+            log::warn!("failed to set TCP read timeout: {err:?}");
+        }
+        let last_message = Arc::new(LastMessage(AtomicU64::new(LastMessage::now())));
         let (disp_send, disp_recv) = unbounded();
         let (msg_send, msg_recv) = unbounded();
         let terminated = Arc::new(AtomicBool::new(false));
@@ -178,13 +231,15 @@ impl SessionWorker {
             dispatching_thread: {
                 let stream = transport.stream;
                 let terminated = terminated.clone();
+                let last_message = last_message.clone();
                 thread::Builder::new().name("session-disp".into()).spawn(move || {
-                    dispatch_messages(disp_recv, msg_send, stream);
+                    dispatch_messages(disp_recv, msg_send, stream, &last_message);
                     terminated.store(true, Ordering::SeqCst);
                 }).expect("no se pudo crear el hilo session-disp")
             },
             sender: disp_send,
             terminated,
+            last_message,
         }
     }
 
@@ -207,7 +262,7 @@ impl SessionWorker {
     }
 
     pub fn has_terminated(&self) -> bool {
-        self.terminated.load(Ordering::SeqCst)
+        self.terminated.load(Ordering::SeqCst) || self.last_message.is_stale()
     }
 }
 
@@ -217,6 +272,18 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// Wait for the answer to a request.  No answer means that the connection is dead:
+    /// it is closed, and the next `SessionService::connected` opens a new one.
+    fn wait<T>(&self, receiver: Receiver<T>) -> Result<T, Error> {
+        receiver.recv_timeout(REQUEST_TIMEOUT).map_err(|err| {
+            if err == RecvTimeoutError::Timeout {
+                log::warn!("audio session: the server does not answer, closing the connection");
+                self.request_shutdown();
+            }
+            Error::SessionDisconnected
+        })
+    }
+
     pub fn get_mercury_protobuf<T>(&self, uri: String) -> Result<T, Error>
     where
         T: protobuf::Message,
@@ -242,7 +309,7 @@ impl SessionHandle {
             .send(DispatchCmd::MercuryReq { callback, request })
             .ok()
             .ok_or(Error::SessionDisconnected)?;
-        let response = receiver.recv().ok().ok_or(Error::SessionDisconnected)?;
+        let response = self.wait(receiver)?;
         let first_part = response
             .payload
             .into_iter()
@@ -261,7 +328,7 @@ impl SessionHandle {
             })
             .ok()
             .ok_or(Error::SessionDisconnected)?;
-        receiver.recv().ok().ok_or(Error::SessionDisconnected)?
+        self.wait(receiver)?
     }
 
     pub fn get_country_code(&self) -> Option<String> {
@@ -269,7 +336,7 @@ impl SessionHandle {
         self.sender
             .send(DispatchCmd::CountryCodeReq { callback })
             .ok()?;
-        receiver.recv().ok()?
+        self.wait(receiver).ok()?
     }
 
     pub fn request_shutdown(&self) {
@@ -344,12 +411,16 @@ fn dispatch_messages(
     dispatch: Receiver<DispatchCmd>,
     messages: Sender<ShannonMsg>,
     stream: TcpStream,
+    last_message: &LastMessage,
 ) {
     let mut mercury = MercuryDispatcher::new();
     let mut audio_key = AudioKeyDispatcher::new();
     let mut country_code = None;
 
     for disp in dispatch {
+        if matches!(disp, DispatchCmd::DecodedMsg(_)) {
+            last_message.touch();
+        }
         match disp {
             DispatchCmd::MercuryReq { request, callback } => {
                 let msg = mercury.enqueue_request(request, callback);
@@ -370,7 +441,7 @@ fn dispatch_messages(
                 let _ = messages.send(pong_message());
             }
             DispatchCmd::DecodedMsg(msg) if msg.cmd == ShannonMsg::COUNTRY_CODE => {
-                country_code.replace(parse_country_code(msg).unwrap());
+                country_code = parse_country_code(msg).ok().or(country_code);
             }
             DispatchCmd::DecodedMsg(msg) if msg.cmd == ShannonMsg::AES_KEY => {
                 audio_key.handle_aes_key(msg)
@@ -385,17 +456,17 @@ fn dispatch_messages(
                 log::debug!("ignored message: {:?}", msg.cmd);
             }
             DispatchCmd::DecoderError(err) => {
-                log::error!("connection error: {err:?}");
+                log::warn!("audio session: connection error: {err}");
                 let _ = stream.shutdown(Shutdown::Write);
                 break;
             }
             DispatchCmd::EncoderError(err) => {
-                log::error!("connection error: {err:?}");
+                log::warn!("audio session: connection error: {err}");
                 let _ = stream.shutdown(Shutdown::Read);
                 break;
             }
             DispatchCmd::Shutdown => {
-                log::info!("connection shutdown");
+                log::info!("audio session: connection closed");
                 let _ = stream.shutdown(Shutdown::Both);
                 break;
             }
@@ -416,5 +487,111 @@ fn parse_country_code(msg: ShannonMsg) -> Result<String, Error> {
 impl From<serde_json::Error> for Error {
     fn from(error: serde_json::Error) -> Self {
         Error::JsonError(Box::new(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{Ipv4Addr, TcpListener},
+        sync::atomic::AtomicUsize,
+        time::Instant,
+    };
+
+    use super::*;
+    use crate::item_id::ItemIdType;
+
+    const KEY: [u8; 32] = [7; 32];
+
+    /// What the fake server does once the client has connected.
+    #[derive(Clone, Copy)]
+    enum Server {
+        /// Accepts the connection and never says anything, like a network that went away.
+        Silent,
+        /// Closes the connection, like a session that Spotify invalidated.
+        Closes,
+        /// Answers the first audio key request.
+        Answers,
+    }
+
+    /// A service that connects to one local server after another.
+    fn service(servers: Vec<Server>) -> (SessionService, Arc<AtomicUsize>) {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let mut service = SessionService::with_config(SessionConfig {
+            login_creds: Credentials::from_access_token(String::new()),
+            proxy_url: None,
+        });
+        service.connector = Arc::new({
+            let connections = connections.clone();
+            move |config| {
+                let server = *servers
+                    .get(connections.fetch_add(1, Ordering::SeqCst))
+                    .ok_or(Error::ConnectionFailed)?;
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                let stream = TcpStream::connect(listener.local_addr()?)?;
+                let (remote, _) = listener.accept()?;
+                thread::spawn(move || serve(server, remote));
+                Ok(SessionConnection {
+                    credentials: config.login_creds,
+                    transport: Transport {
+                        encoder: ShannonEncoder::new(stream.try_clone()?, &KEY),
+                        decoder: ShannonDecoder::new(stream.try_clone()?, &KEY),
+                        stream,
+                    },
+                })
+            }
+        });
+        (service, connections)
+    }
+
+    fn serve(server: Server, stream: TcpStream) {
+        match server {
+            Server::Silent => thread::sleep(Duration::from_secs(5)),
+            Server::Closes => {}
+            Server::Answers => {
+                let mut decoder = ShannonDecoder::new(stream.try_clone().unwrap(), &KEY);
+                let request = decoder.decode().unwrap();
+                let seq = &request.payload[36..40];
+                let mut encoder = ShannonEncoder::new(stream.try_clone().unwrap(), &KEY);
+                encoder
+                    .encode(ShannonMsg::new(ShannonMsg::AES_KEY, [seq, &[9; 16]].concat()))
+                    .unwrap();
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+
+    fn audio_key(service: &SessionService) -> Result<AudioKey, Error> {
+        let track = ItemId::from_base16(&"1".repeat(32), ItemIdType::Track).unwrap();
+        service.connected()?.get_audio_key(track, FileId::default())
+    }
+
+    #[test]
+    fn a_silent_connection_is_replaced() {
+        let (service, connections) = service(vec![Server::Silent, Server::Answers]);
+        let start = Instant::now();
+        assert!(matches!(audio_key(&service), Err(Error::SessionDisconnected)));
+        assert!(start.elapsed() < Duration::from_secs(2), "the request waited too long");
+        thread::sleep(Duration::from_millis(50));
+        assert!(audio_key(&service).is_ok());
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_invalidated_session_is_replaced() {
+        let (service, connections) = service(vec![Server::Closes, Server::Answers]);
+        service.connected().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(!service.is_connected());
+        assert!(audio_key(&service).is_ok());
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_session_not_heard_for_long_is_stale() {
+        let last = LastMessage(AtomicU64::new(LastMessage::now()));
+        assert!(!last.is_stale());
+        last.0.fetch_sub(MAX_SILENCE.as_secs() + 5, Ordering::Relaxed);
+        assert!(last.is_stale());
     }
 }

@@ -34,6 +34,8 @@ pub struct PlaybackManager {
     sink: DefaultAudioSink,
     event_send: Sender<PlayerEvent>,
     current: Option<(MediaPath, Sender<Msg>)>,
+    /// channel count and sample rate that the current source was made for
+    format: Option<(usize, u32)>,
 }
 
 impl PlaybackManager {
@@ -42,20 +44,30 @@ impl PlaybackManager {
             sink,
             event_send,
             current: None,
+            format: None,
         }
     }
 
-    pub fn play(&mut self, loaded: LoadedPlaybackItem) {
+    /// Whether the output was reopened with a format that the current source was not made for.
+    pub fn format_changed(&self) -> bool {
+        self.format
+            .is_some_and(|f| f != (self.sink.channel_count(), self.sink.sample_rate()))
+    }
+
+    /// Hand the item to the output.  It sounds after `resume` on the sink.
+    pub fn load(&mut self, loaded: LoadedPlaybackItem) {
         let path = loaded.file.path();
         let source = DecoderSource::new(
             loaded.file,
             loaded.source,
             loaded.norm_factor,
+            loaded.start,
             self.event_send.clone(),
         );
         self.current = Some((path, source.actor.sender()));
-        if source.sample_rate() == self.sink.sample_rate()
-            && source.channel_count() == self.sink.channel_count()
+        let (channel_count, sample_rate) = (self.sink.channel_count(), self.sink.sample_rate());
+        self.format = Some((channel_count, sample_rate));
+        if source.sample_rate() == sample_rate && source.channel_count() == channel_count
         {
             // We can start playing the source right away.
             self.sink.play(source);
@@ -64,15 +76,14 @@ impl PlaybackManager {
             // resample before pushing to the sink.
             let source = ResampledSource::new(
                 source,
-                self.sink.sample_rate(),
+                sample_rate,
                 ResamplingQuality::SincMediumQuality,
             );
             // Source output streams also have a different channel count. Map the stereo
             // channels and silence the others.
-            let source = StereoMappedSource::new(source, self.sink.channel_count());
+            let source = StereoMappedSource::new(source, channel_count);
             self.sink.play(source);
         }
-        self.sink.resume();
     }
 
     pub fn seek(&self, position: Duration) {
@@ -110,6 +121,7 @@ impl DecoderSource {
         file: MediaFile,
         decoder: AudioDecoder,
         norm_factor: f32,
+        start: u64,
         event_send: Sender<PlayerEvent>,
     ) -> Self {
         const REPORT_PRECISION: Duration = Duration::from_millis(900);
@@ -130,7 +142,8 @@ impl DecoderSource {
         // We keep track of the current play-head position by sharing an atomic sample
         // counter with the decoding worker.  Worker is setting this on seek, we are
         // incrementing on reading from the ring-buffer.
-        let position = Arc::new(AtomicU64::new(0));
+        let start = start * signal_spec.channels.count() as u64;
+        let position = Arc::new(AtomicU64::new(start));
 
         // Because the `n_frames` count that Symphonia gives us can be a bit unreliable,
         // we track the total number of samples in this stream in this atomic, set when
@@ -142,7 +155,7 @@ impl DecoderSource {
         let actor = Worker::spawn_with_default_cap("audio_decoding", {
             let position = Arc::clone(&position);
             let total_samples = Arc::clone(&total_samples);
-            move |this| Worker::new(this, decoder, buffer, position, total_samples)
+            move |this| Worker::new(this, decoder, buffer, position, total_samples, start)
         });
         let _ = actor.send(Msg::Read);
 
@@ -277,6 +290,7 @@ impl Worker {
         output: SpscRb<f32>,
         position: Arc<AtomicU64>,
         total_samples: Arc<AtomicU64>,
+        start: u64,
     ) -> Self {
         const DEFAULT_MAX_FRAMES: u64 = 8 * 1024;
 
@@ -302,7 +316,7 @@ impl Worker {
             output,
             position,
             total_samples,
-            samples_written: 0,
+            samples_written: start,
             samples_to_write: 0..0, // Arbitrary empty range.
             is_reading: false,
         }

@@ -8,13 +8,11 @@ use eframe::egui;
 use psst_backend::library::PlaylistRef;
 use psst_backend::playlist_order::{self, Recents, SortMode, LIKED_URI};
 
-use crate::{anim, overlay, playlist_display_name, theme, App};
-
-/// How long the left button must be held on a row, without moving, before it lifts and can
-/// be dragged. Anything shorter, or a press that moves first, stays a normal click.
-pub const LIFT_DELAY: f64 = 0.35;
-/// Pointer movement, in points, that turns a held press back into a plain click.
-const LIFT_TOLERANCE: f32 = 6.0;
+use crate::{
+    anim, overlay, playlist_display_name,
+    reorder::{self, Reorder},
+    theme, App,
+};
 
 /// Panel width in compact mode: the cover plus row and panel margins.
 pub(crate) const COMPACT_WIDTH: f32 = 64.0;
@@ -23,8 +21,6 @@ pub(crate) const MIN_WIDTH: f32 = 160.0;
 const MAX_SHARE: f32 = 0.3;
 const THUMB: f32 = 32.0;
 const COMPACT_THUMB: f32 = 36.0;
-/// Distance from the list edge at which a drag scrolls the list, in points.
-const AUTOSCROLL_EDGE: f32 = 28.0;
 
 pub(crate) struct Sidebar {
     pub sort: SortMode,
@@ -33,19 +29,8 @@ pub(crate) struct Sidebar {
     pub compact: bool,
     /// width before going compact, to animate back to it
     expanded_width: f32,
-    press: Press,
-    /// the release that ends a lift must not also count as a click on the row
-    swallow_click: bool,
-}
-
-/// Press-and-hold state of the playlist rows.
-#[derive(Clone)]
-enum Press {
-    Idle,
-    /// left button down on a row since `since`, not moved from `origin` yet
-    Holding { uri: String, since: f64, origin: egui::Pos2 },
-    /// lifted: follows the pointer, held at `grab` from the row's top-left corner
-    Lifted { uri: String, grab: egui::Vec2 },
+    /// press and hold on a playlist (by its URI) to move it
+    reorder: Reorder<String>,
 }
 
 impl Sidebar {
@@ -56,8 +41,7 @@ impl Sidebar {
             recents: playlist_order::load_recents(),
             compact,
             expanded_width: 220.0,
-            press: Press::Idle,
-            swallow_click: false,
+            reorder: Reorder::default(),
         }
     }
 }
@@ -189,22 +173,8 @@ impl App {
 
         let order = self.sidebar_order();
         let ctx = ui.ctx().clone();
-        let (time, pointer, primary_down, primary_pressed, any_released, press_origin) = ctx.input(|i| {
-            let p = &i.pointer;
-            (i.time, p.interact_pos(), p.primary_down(), p.primary_pressed(), p.any_released(), p.press_origin())
-        });
-        if let Press::Lifted { .. } = self.sidebar.press {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.sidebar.press = Press::Idle;
-            }
-        }
-        if !primary_down && !any_released {
-            self.sidebar.swallow_click = false;
-        }
-        let lifted = match &self.sidebar.press {
-            Press::Lifted { uri, grab } => Some((uri.clone(), *grab)),
-            _ => None,
-        };
+        self.sidebar.reorder.begin(&ctx);
+        let lifted = self.sidebar.reorder.lifted().cloned();
 
         let mut click = None;
         let mut menu = None;
@@ -217,7 +187,7 @@ impl App {
             for &i in &order {
                 let p = &self.playlists[i];
                 let selected = self.selected_playlist == Some(i);
-                let is_lifted = lifted.as_ref().is_some_and(|(uri, _)| *uri == p.uri);
+                let is_lifted = lifted.as_ref().is_some_and(|uri| *uri == p.uri);
                 let rect = ui
                     .scope(|ui| {
                         if is_lifted {
@@ -237,12 +207,11 @@ impl App {
                 }
                 if p.uri != LIKED_URI {
                     rows.push((p.uri.clone(), rect));
-                    // left button only: the right one never lifts a row
-                    if primary_pressed && response.is_pointer_button_down_on() {
+                    if Reorder::<String>::pressed(ui, &response) {
                         pressed = Some(p.uri.clone());
                     }
                 }
-                if self.sidebar.swallow_click || lifted.is_some() {
+                if !self.sidebar.reorder.clickable() {
                     continue;
                 }
                 if response.double_clicked() {
@@ -251,63 +220,13 @@ impl App {
                     click = Some(RowClick::Select(i));
                 }
             }
-            if let (Some(uri), Some(origin)) = (pressed, press_origin) {
-                self.sidebar.press = Press::Holding { uri, since: time, origin };
-            }
-
-            match self.sidebar.press.clone() {
-                Press::Idle => {}
-                Press::Holding { uri, since, origin } => {
-                    let moved = pointer.map_or(true, |pos| pos.distance(origin) > LIFT_TOLERANCE);
-                    if !primary_down || moved {
-                        self.sidebar.press = Press::Idle;
-                    } else if time - since >= LIFT_DELAY {
-                        if let Some((_, rect)) = rows.iter().find(|(u, _)| *u == uri) {
-                            self.sidebar.press = Press::Lifted { uri, grab: origin - rect.min };
-                            self.sidebar.swallow_click = true;
-                        } else {
-                            self.sidebar.press = Press::Idle;
-                        }
-                        ctx.request_repaint();
-                    } else {
-                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIFT_DELAY - (time - since)));
-                    }
-                }
-                Press::Lifted { uri, grab } => {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                    let clip = ui.clip_rect();
-                    if let (Some(pos), Some((_, first))) = (pointer, rows.first()) {
-                        let inside = clip.contains(pos);
-                        let slot = rows.iter().position(|(_, r)| pos.y < r.center().y).unwrap_or(rows.len());
-                        if inside {
-                            let gap = ui.spacing().item_spacing.y / 2.0;
-                            let y = rows.get(slot).map_or_else(|| rows[rows.len() - 1].1.bottom() + gap, |(_, r)| r.top() - gap);
-                            ui.painter().hline(first.x_range(), y, egui::Stroke::new(2.0_f32, theme::accent_color()));
-                        }
-                        if !primary_down && inside {
-                            dropped = Some((uri.clone(), slot));
-                        }
-                        // near the top or bottom edge the list scrolls under the lifted row
-                        if clip.x_range().contains(pos.x) {
-                            let delta = if pos.y < clip.top() + AUTOSCROLL_EDGE {
-                                6.0
-                            } else if pos.y > clip.bottom() - AUTOSCROLL_EDGE {
-                                -6.0
-                            } else {
-                                0.0
-                            };
-                            if delta != 0.0 {
-                                ui.scroll_with_delta(egui::vec2(0.0, delta));
-                                ctx.request_repaint();
-                            }
-                        }
-                        if let Some(p) = self.playlists.iter().find(|p| p.uri == uri) {
-                            self.lifted_row(&ctx, p, pos - grab, first.width(), compact);
-                        }
-                    }
-                    if !primary_down {
-                        self.sidebar.press = Press::Idle;
-                    }
+            let moved = self.sidebar.reorder.update(ui, &rows, pressed);
+            dropped = moved.dropped;
+            if let Some((uri, top_left, width)) = moved.lifted {
+                if let Some(p) = self.playlists.iter().find(|p| p.uri == uri) {
+                    reorder::floating(&ctx, "playlist_lifted", top_left, width, |ui| {
+                        self.playlist_row(ui, p, true, compact);
+                    });
                 }
             }
         });
@@ -330,30 +249,6 @@ impl App {
             None => {}
         }
         false
-    }
-
-    /// The lifted row, drawn above everything at `top_left`: raised with a shadow and an accent edge.
-    fn lifted_row(&self, ctx: &egui::Context, p: &PlaylistRef, top_left: egui::Pos2, width: f32, compact: bool) {
-        egui::Area::new(egui::Id::new("playlist_lifted"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(top_left)
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::default()
-                    .fill(ui.visuals().panel_fill)
-                    .rounding(theme::rounding())
-                    .stroke(egui::Stroke::new(1.5_f32, theme::accent_color()))
-                    .shadow(egui::Shadow {
-                        offset: egui::vec2(0.0, 6.0),
-                        blur: 16.0,
-                        spread: 0.0,
-                        color: egui::Color32::from_black_alpha(110),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        self.playlist_row(ui, p, true, compact);
-                    });
-            });
     }
 
     fn sidebar_header(&mut self, ui: &mut egui::Ui, compact: bool, in_overlay: bool) {

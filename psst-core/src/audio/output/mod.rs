@@ -27,4 +27,8 @@ pub trait AudioSink {
     fn resume(&self);
     fn stop(&self);
     fn close(&self);
+    /// The output is playing but the device does not take samples; it is being reopened.
+    fn is_broken(&self) -> bool {
+        false
+    }
 }

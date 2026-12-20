@@ -3,19 +3,25 @@
 use std::{
     collections::{HashMap, HashSet},
     env,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     time::Duration,
 };
 
 use futures::{stream, StreamExt};
 use librespot_core::{
     authentication::Credentials, cache::Cache, config::SessionConfig, date::Date,
-    session::Session, spotify_id::SpotifyId, FileId,
+    error::ErrorKind, session::Session, spotify_id::SpotifyId, FileId,
 };
 use librespot_metadata::{Metadata, Playlist as LsPlaylist, Track as LsTrack};
 use librespot_protocol::{context_page::ContextPage, playlist4_external::SelectedListContent};
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+
+use crate::track_meta::{FetchError, REQUEST_TIMEOUT};
 
 const CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
@@ -108,7 +114,9 @@ pub struct PlaylistRef {
     pub revision: String,
 }
 
+#[derive(Clone)]
 pub struct TrackRef {
+    /// Empty while the metadata is pending; see [`crate::track_meta`].
     pub name: String,
     pub uri: String,
     pub duration: Duration,
@@ -147,7 +155,10 @@ pub async fn connect() -> Session {
     session
         .connect(credentials, true)
         .await
+        .inspect_err(|e| log::error!("library session: could not connect: {e}"))
         .expect("could not connect the library session");
+    crate::logfile::hide(&session.username());
+    log::info!("library session: connected");
     session
 }
 
@@ -275,14 +286,14 @@ pub async fn refresh_playlists(session: &Session) -> Option<Vec<PlaylistRef>> {
     let bytes = match session.spclient().get_rootlist(0, Some(200)).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("playlists: could not read the playlist list (rootlist): {e:?}");
+            log::warn!("playlists: could not read the playlist list (rootlist): {e}");
             return None;
         }
     };
     let content = match SelectedListContent::parse_from_bytes(&bytes) {
         Ok(content) => content,
         Err(e) => {
-            eprintln!("playlists: unreadable rootlist: {e}");
+            log::warn!("playlists: unreadable rootlist: {e}");
             return None;
         }
     };
@@ -318,7 +329,7 @@ pub async fn refresh_playlists(session: &Session) -> Option<Vec<PlaylistRef>> {
             entries.push(c.clone());
         }
     }
-    eprintln!("playlists: {reused} unchanged, {fetched} fetched from Spotify, {kept} kept from cache after errors");
+    log::info!("playlists: {reused} unchanged, {fetched} fetched from Spotify, {kept} kept from cache after errors");
 
     let mut out = vec![liked_playlist(username.clone())];
     out.extend(entries.iter().map(CachedPlaylist::to_ref));
@@ -333,7 +344,7 @@ pub async fn playlist_ref(session: &Session, uri: &str) -> Option<PlaylistRef> {
     let p = match LsPlaylist::get(session, &id).await {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("playlists: could not read {uri}: {e:?}");
+            log::warn!("playlists: could not read a playlist: {e}");
             return None;
         }
     };
@@ -428,6 +439,21 @@ fn decode_entities(s: &str) -> String {
 mod tests {
     use super::strip_html;
 
+    /// Needs the network and a saved login (use a copied `HOME`); reads two tracks.
+    /// The requests go over HTTP with their own token, so they must survive the loss of the
+    /// connection to the access point.
+    #[tokio::test]
+    #[ignore]
+    async fn live_requests_without_the_session_connection() {
+        let uris = std::env::var("TRACKS_PROBE").expect("TRACKS_PROBE=uri,uri");
+        let (first, second) = uris.split_once(',').unwrap();
+        let session = super::connect().await;
+        assert!(super::fetch_track(&session, first).await.is_ok());
+        session.shutdown();
+        assert!(session.is_invalid());
+        assert!(super::fetch_track(&session, second).await.is_ok());
+    }
+
     #[test]
     fn limpia_html_de_descripciones() {
         assert_eq!(
@@ -453,18 +479,23 @@ async fn first_track_cover(session: &Session, playlist: &LsPlaylist) -> Option<F
     track.album.covers.iter().min_by_key(|c| c.width).map(|c| c.id)
 }
 
-pub async fn tracks(session: &Session, uri: &str) -> Vec<TrackRef> {
+/// The tracks of a playlist, or `None` if it could not be read.  Those whose metadata did not
+/// arrive in time have an empty name.
+pub async fn tracks(session: &Session, uri: &str) -> Option<Vec<TrackRef>> {
     let items: Vec<(String, Option<i64>)> = if uri == "collection" {
-        liked_track_uris(session).await
+        liked_track_uris(session).await?
     } else {
-        let Some(id_str) = uri.strip_prefix("spotify:playlist:") else {
-            return vec![];
-        };
-        let Ok(id) = SpotifyId::from_base62(id_str) else {
-            return vec![];
-        };
-        let Ok(playlist) = LsPlaylist::get(session, &id).await else {
-            return vec![];
+        let id = SpotifyId::from_base62(uri.strip_prefix("spotify:playlist:")?).ok()?;
+        let playlist = match timeout(REQUEST_TIMEOUT, LsPlaylist::get(session, &id)).await {
+            Ok(Ok(playlist)) => playlist,
+            Ok(Err(e)) => {
+                log::warn!("playlists: could not read the tracks of a playlist: {e}");
+                return None;
+            }
+            Err(_) => {
+                log::warn!("playlists: no answer when reading the tracks of a playlist");
+                return None;
+            }
         };
         playlist
             .contents
@@ -476,7 +507,7 @@ pub async fn tracks(session: &Session, uri: &str) -> Vec<TrackRef> {
             })
             .collect()
     };
-    resolve_tracks(session, items).await
+    Some(resolve_tracks(session, items).await)
 }
 
 fn format_added_at(ms: i64) -> Option<String> {
@@ -484,94 +515,113 @@ fn format_added_at(ms: i64) -> Option<String> {
     Some(format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day()))
 }
 
+/// Limits for the tracks asked for before showing a playlist; the rest come later, in order
+/// (see [`crate::track_meta`]).  librespot refuses more than 300 requests in 30 seconds.
+const FIRST_PASS: usize = 200;
+const FIRST_PASS_TIME: Duration = Duration::from_secs(6);
+
 async fn resolve_tracks(session: &Session, items: Vec<(String, Option<i64>)>) -> Vec<TrackRef> {
-    let mut resolved: Vec<(usize, TrackRef)> = Vec::with_capacity(items.len());
-    let mut to_fetch: Vec<(usize, String, Option<i64>)> = Vec::new();
-
-    {
+    let mut missing: Vec<String> = {
         let cache = track_cache().lock().unwrap();
-        for (idx, (uri, added_at_ms)) in items.into_iter().enumerate() {
+        items.iter().filter(|(uri, _)| !cache.contains_key(uri)).map(|(uri, _)| uri.clone()).collect()
+    };
+    let total = missing.len();
+    missing.truncate(FIRST_PASS);
+
+    let limited = AtomicBool::new(false);
+    let fetched: Vec<TrackRef> = stream::iter(missing)
+        .map(|uri| {
+            let limited = &limited;
+            async move {
+                if limited.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let result = timeout(REQUEST_TIMEOUT, fetch_track(session, &uri)).await.ok()?;
+                if result.as_ref().is_err_and(|e| *e == FetchError::RateLimited) {
+                    limited.store(true, Ordering::Relaxed);
+                }
+                result.ok()
+            }
+        })
+        .buffer_unordered(NAME_CONCURRENCY)
+        .take_until(tokio::time::sleep(FIRST_PASS_TIME))
+        .filter_map(|track| async { track })
+        .collect()
+        .await;
+    if total > 0 {
+        log::info!("metadata: {} of {total} new tracks read, the rest will follow", fetched.len());
+    }
+    remember_tracks(&fetched, true);
+
+    let cache = track_cache().lock().unwrap();
+    items
+        .into_iter()
+        .map(|(uri, added_at_ms)| {
+            let added_at = added_at_ms.and_then(format_added_at);
             match cache.get(&uri) {
-                Some(data) => {
-                    let added_at = added_at_ms.and_then(format_added_at);
-                    resolved.push((idx, cached_to_track_ref(&uri, added_at, data)));
-                }
-                None => to_fetch.push((idx, uri, added_at_ms)),
+                Some(data) => cached_to_track_ref(&uri, added_at, data),
+                None => pending_track(uri, added_at),
             }
+        })
+        .collect()
+}
+
+/// Asks Spotify for a track, once.
+pub(crate) async fn fetch_track(session: &Session, uri: &str) -> Result<TrackRef, FetchError> {
+    let id = uri
+        .strip_prefix("spotify:track:")
+        .and_then(|id| SpotifyId::from_base62(id).ok())
+        .ok_or(FetchError::Gone)?;
+    let t = LsTrack::get(session, &id).await.map_err(|e| match e.kind {
+        ErrorKind::ResourceExhausted => FetchError::RateLimited,
+        ErrorKind::NotFound | ErrorKind::InvalidArgument => FetchError::Gone,
+        _ => {
+            log::warn!("metadata: could not read a track: {e}");
+            FetchError::Temporary
         }
+    })?;
+    if t.name.is_empty() {
+        return Err(FetchError::Gone);
     }
+    let artists: Vec<String> = t.artists.iter().map(|a| a.name.clone()).collect();
+    Ok(TrackRef {
+        uri: uri.to_string(),
+        duration: Duration::from_millis(t.duration.max(0) as u64),
+        artist: join_artists(&artists),
+        artists,
+        artist_uris: artist_uris_of(&t.artists),
+        year: (t.album.date.year() != 0).then(|| t.album.date.year()),
+        cover: t.album.covers.iter().min_by_key(|c| c.width).map(|c| c.id),
+        cover_large: t.album.covers.iter().max_by_key(|c| c.width).map(|c| c.id),
+        album: t.album.name,
+        name: t.name,
+        added_at: None,
+    })
+}
 
-    if !to_fetch.is_empty() {
-        let fetched: Vec<(usize, TrackRef, Option<(String, CachedTrackData)>)> = stream::iter(to_fetch)
-            .map(|(idx, uri, added_at_ms)| async move {
-                let added_at = added_at_ms.and_then(format_added_at);
-                let id = uri
-                    .strip_prefix("spotify:track:")
-                    .and_then(|id| SpotifyId::from_base62(id).ok());
-                match id {
-                    Some(id) => match LsTrack::get(session, &id).await {
-                        Ok(t) => {
-                            let cover = t.album.covers.iter().min_by_key(|c| c.width).map(|c| c.id);
-                            let cover_large = t.album.covers.iter().max_by_key(|c| c.width).map(|c| c.id);
-                            let name = t.name;
-                            let duration_ms = t.duration.max(0) as u64;
-                            let artists: Vec<String> = t.artists.iter().map(|a| a.name.clone()).collect();
-                            let artist_uris = artist_uris_of(&t.artists);
-                            let artist = join_artists(&artists);
-                            let album = t.album.name;
-                            let year = (t.album.date.year() != 0).then(|| t.album.date.year());
-
-                            let cached = CachedTrackData {
-                                name: name.clone(),
-                                duration_ms,
-                                artist: artists.first().cloned().unwrap_or_default(),
-                                artists: artists.clone(),
-                                artist_uris: artist_uris.clone(),
-                                album: album.clone(),
-                                year,
-                                cover: cover.map(|f| f.0),
-                                cover_large: cover_large.map(|f| f.0),
-                            };
-                            let track_ref = TrackRef {
-                                name,
-                                uri: uri.clone(),
-                                duration: Duration::from_millis(duration_ms),
-                                artist,
-                                artists,
-                                artist_uris,
-                                album,
-                                year,
-                                cover,
-                                cover_large,
-                                added_at,
-                            };
-                            (idx, track_ref, Some((uri, cached)))
-                        }
-                        Err(_) => (idx, empty_track_ref(uri, added_at), None),
-                    },
-                    None => (idx, empty_track_ref(uri, added_at), None),
-                }
-            })
-            .buffer_unordered(NAME_CONCURRENCY)
-            .collect()
-            .await;
-
-        let mut cache = track_cache().lock().unwrap();
-        let mut any_new = false;
-        for (idx, track_ref, cache_entry) in fetched {
-            if let Some((uri, data)) = cache_entry {
-                cache.insert(uri, data);
-                any_new = true;
-            }
-            resolved.push((idx, track_ref));
-        }
-        if any_new {
-            persist_track_cache(&cache);
-        }
+/// Adds tracks to the cache.  Only what was really read: a track that failed or is not
+/// available is asked for again next time.
+pub(crate) fn remember_tracks(tracks: &[TrackRef], write: bool) {
+    static UNWRITTEN: AtomicBool = AtomicBool::new(false);
+    let mut cache = track_cache().lock().unwrap();
+    for t in tracks.iter().filter(|t| !t.duration.is_zero()) {
+        let data = CachedTrackData {
+            name: t.name.clone(),
+            duration_ms: t.duration.as_millis() as u64,
+            artist: t.artists.first().cloned().unwrap_or_default(),
+            artists: t.artists.clone(),
+            artist_uris: t.artist_uris.clone(),
+            album: t.album.clone(),
+            year: t.year,
+            cover: t.cover.map(|f| f.0),
+            cover_large: t.cover_large.map(|f| f.0),
+        };
+        cache.insert(t.uri.clone(), data);
+        UNWRITTEN.store(true, Ordering::Relaxed);
     }
-
-    resolved.sort_by_key(|(idx, _)| *idx);
-    resolved.into_iter().map(|(_, t)| t).collect()
+    if write && UNWRITTEN.swap(false, Ordering::Relaxed) {
+        persist_track_cache(&cache);
+    }
 }
 
 /// Una petición por canción reproducida, nunca en lote: en lote vuelven los 429.
@@ -611,9 +661,10 @@ async fn refresh_cached_artists(session: &Session, uri: &str) -> Option<(Vec<Str
     Some((artists, uris))
 }
 
-fn empty_track_ref(uri: String, added_at: Option<String>) -> TrackRef {
+/// A track whose metadata has not arrived yet.
+pub(crate) fn pending_track(uri: String, added_at: Option<String>) -> TrackRef {
     TrackRef {
-        name: uri.clone(),
+        name: String::new(),
         uri,
         duration: Duration::ZERO,
         artist: String::new(),
@@ -627,18 +678,27 @@ fn empty_track_ref(uri: String, added_at: Option<String>) -> TrackRef {
     }
 }
 
-pub async fn liked_uri_set(session: &Session) -> HashSet<String> {
-    liked_track_uris(session).await.into_iter().map(|(uri, _)| uri).collect()
+/// A track that Spotify does not know (removed, a local file, an episode).
+pub(crate) fn unavailable_track(uri: String) -> TrackRef {
+    TrackRef { name: t!("backend.track_unavailable").to_string(), ..pending_track(uri, None) }
 }
 
-async fn liked_track_uris(session: &Session) -> Vec<(String, Option<i64>)> {
+pub async fn liked_uri_set(session: &Session) -> HashSet<String> {
+    liked_track_uris(session).await.unwrap_or_default().into_iter().map(|(uri, _)| uri).collect()
+}
+
+async fn liked_track_uris(session: &Session) -> Option<Vec<(String, Option<i64>)>> {
     let username = session.username();
     let collection_uri = format!("spotify:user:{username}:collection");
-    let ctx = match session.spclient().get_context(&collection_uri).await {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("liked songs: could not read the collection: {e:?}");
-            return vec![];
+    let ctx = match timeout(REQUEST_TIMEOUT, session.spclient().get_context(&collection_uri)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            log::warn!("liked songs: could not read the collection: {e}");
+            return None;
+        }
+        Err(_) => {
+            log::warn!("liked songs: no answer when reading the collection");
+            return None;
         }
     };
 
@@ -667,7 +727,7 @@ async fn liked_track_uris(session: &Session) -> Vec<(String, Option<i64>)> {
         collect_uris(&page, &mut out);
         next_page_url = page.next_page_url.clone();
     }
-    out
+    Some(out)
 }
 
 fn collect_uris(page: &ContextPage, out: &mut Vec<(String, Option<i64>)>) {

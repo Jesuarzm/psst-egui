@@ -192,6 +192,10 @@ impl Transport {
             if let Err(err) = stream.set_write_timeout(Some(NET_IO_TIMEOUT)) {
                 log::warn!("failed to set TCP write timeout: {err:?}");
             }
+            // for the handshake; the session sets its own afterwards
+            if let Err(err) = stream.set_read_timeout(Some(NET_IO_TIMEOUT)) {
+                log::warn!("failed to set TCP read timeout: {err:?}");
+            }
             log::info!("successfully connected to AP: {ap}");
             return Self::exchange_keys(stream);
         }

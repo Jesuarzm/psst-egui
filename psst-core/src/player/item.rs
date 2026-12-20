@@ -23,12 +23,24 @@ pub struct LoadedPlaybackItem {
     pub file: MediaFile,
     pub source: AudioDecoder,
     pub norm_factor: f32,
+    /// Timestamp (in frames) where `source` starts, when it is not the beginning.
+    pub start: u64,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct PlaybackItem {
     pub item_id: ItemId,
     pub norm_level: NormalizationLevel,
+}
+
+impl LoadedPlaybackItem {
+    /// Make the playback start at `position`.
+    pub fn start_at(&mut self, position: Duration) {
+        match self.source.seek(position) {
+            Ok(timestamp) => self.start = timestamp,
+            Err(err) => log::warn!("could not go back to {position:.0?}: {err}"),
+        }
+    }
 }
 
 impl PlaybackItem {
@@ -58,6 +70,7 @@ impl PlaybackItem {
             file,
             source,
             norm_factor,
+            start: 0,
         })
     }
 }

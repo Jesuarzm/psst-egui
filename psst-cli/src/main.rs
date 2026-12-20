@@ -102,7 +102,7 @@ fn play_item(
         }
     });
 
-    for event in player.receiver() {
+    while let Some(event) = player.next_event() {
         player.handle(event);
     }
     output.sink().close();

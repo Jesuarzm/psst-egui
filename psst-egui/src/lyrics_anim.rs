@@ -8,8 +8,11 @@ use psst_backend::lyrics::{self, LyricLine};
 
 use crate::{anim, karaoke};
 
-/// lines shown above and below the current one
-const CONTEXT: usize = 4;
+/// shown for a break without vocals
+const PAUSE: &str = "♪";
+
+/// lines shown above and below the current one, unless the settings say otherwise
+pub const DEFAULT_CONTEXT: usize = 4;
 /// vertical space between lines, in points
 const GAP: f32 = 14.0;
 /// lay out the next line ahead of its turn (see [`View::prewarm`])
@@ -22,8 +25,10 @@ pub struct View<'a> {
     pub translation: Option<&'a [String]>,
     pub karaoke: bool,
     /// a separate animation per track: a new song starts on its line instead of scrolling
-    pub track: Option<&'a str>,
+    pub track: (Option<&'a str>, Option<lyrics::LyricsSource>),
     pub accent: Color32,
+    /// lines shown above and below the current one
+    pub context: usize,
 }
 
 /// [`anim::LYRICS_LEAD`], to the millisecond
@@ -48,8 +53,8 @@ fn quantize(size: f32) -> f32 {
     (size / 2.0).round() * 2.0
 }
 
-fn main_size(emphasis: f32) -> f32 {
-    quantize(24.0 + 8.0 * emphasis)
+fn main_size(text: &str, emphasis: f32) -> f32 {
+    if text == PAUSE { 16.0 } else { quantize(24.0 + 8.0 * emphasis) }
 }
 
 fn extra_size(emphasis: f32) -> f32 {
@@ -63,14 +68,13 @@ impl View<'_> {
     fn extras(&self, idx: usize) -> impl Iterator<Item = &str> {
         [self.pronunciation, self.translation]
             .into_iter()
-            .filter_map(move |lines| lines?.get(idx).map(String::as_str))
-            .filter(|t| !t.is_empty())
+            .filter_map(move |lines| lyrics::shown_extra(&self.lines[idx].text, lines?.get(idx)?))
     }
 
     fn text(&self, idx: usize) -> &str {
         let text = self.lines[idx].text.as_str();
         if text.is_empty() {
-            "♪"
+            PAUSE
         } else {
             text
         }
@@ -107,7 +111,7 @@ impl View<'_> {
         let weak = ui.visuals().weak_text_color();
         let text_color = ui.visuals().text_color();
 
-        let Some(lyrics::LineWindow { lo, hi, base }) = lyrics::line_window(self.lines.len(), pos, CONTEXT) else {
+        let Some(lyrics::LineWindow { lo, hi, base }) = lyrics::line_window(self.lines.len(), pos, self.context) else {
             return pos;
         };
         // laid out uncolored (PLACEHOLDER) and tinted when painted, so the per-frame color fade reuses egui's galley cache
@@ -118,7 +122,7 @@ impl View<'_> {
                 let emphasis = (1.0 - d).clamp(0.0, 1.0);
                 let alpha = (1.0 - 0.2 * d).clamp(0.15, 1.0);
                 let color = weak.lerp_to_gamma(accent, emphasis).gamma_multiply(alpha);
-                let main = layout(self.text(idx), main_size(emphasis));
+                let main = layout(self.text(idx), main_size(self.text(idx), emphasis));
                 let mut galleys: Block = match karaoke {
                     Some((line, p)) if line == idx => {
                         let unsung = weak.lerp_to_gamma(text_color, emphasis).gamma_multiply(alpha);
@@ -180,7 +184,7 @@ impl View<'_> {
         };
         let next = current + 1;
         if next < self.lines.len() {
-            let mut sizes: Vec<(f32, f32)> = (0..=8).map(|s| s as f32 / 8.0).map(|e| (main_size(e), extra_size(e))).collect();
+            let mut sizes: Vec<(f32, f32)> = (0..=8).map(|s| s as f32 / 8.0).map(|e| (main_size(self.text(next), e), extra_size(e))).collect();
             sizes.dedup();
             for (main, extra) in sizes {
                 layout(self.text(next), main);
@@ -190,10 +194,10 @@ impl View<'_> {
             }
         }
         // the current line shrinks back to the base size as it leaves
-        layout(self.text(current), main_size(0.0));
-        let entering = next + CONTEXT;
+        layout(self.text(current), main_size(self.text(current), 0.0));
+        let entering = next + self.context;
         if entering < self.lines.len() {
-            layout(self.text(entering), main_size(0.0));
+            layout(self.text(entering), main_size(self.text(entering), 0.0));
             for t in self.extras(entering) {
                 layout(t, extra_size(0.0));
             }

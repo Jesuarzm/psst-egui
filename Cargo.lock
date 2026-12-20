@@ -6280,13 +6280,16 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
+ "flate2",
  "futures",
  "image 0.25.6",
+ "libc",
  "librespot-core",
  "librespot-metadata",
  "librespot-oauth",
  "librespot-protocol",
  "lindera",
+ "log",
  "mpris-server",
  "oauth2 4.4.2",
  "open",
@@ -6296,6 +6299,7 @@ dependencies = [
  "psst-core",
  "rand 0.9.1",
  "reqwest 0.11.27",
+ "roxmltree",
  "rust-i18n",
  "serde",
  "serde_json",
@@ -6357,7 +6361,7 @@ dependencies = [
 
 [[package]]
 name = "psst-egui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -6366,6 +6370,7 @@ dependencies = [
  "image 0.25.6",
  "libc",
  "librespot-core",
+ "log",
  "open",
  "psst-backend",
  "psst-core",

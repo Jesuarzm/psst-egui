@@ -12,7 +12,7 @@ use librespot_protocol::clienttoken_http::{
 use parking_lot::Mutex;
 use protobuf::{Enum, Message};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 pub type ClientTokenProviderHandle = Arc<ClientTokenProvider>;
 
@@ -234,7 +234,7 @@ impl ClientTokenProvider {
                 .iter()
                 .map(|d| d.domain.clone())
                 .collect(),
-            timestamp: Instant::now(),
+            timestamp: SystemTime::now(),
         })
     }
 
